@@ -342,7 +342,7 @@ func (a *App) probeKnownRendererPorts(ctx context.Context) *RendererInfo {
 	for _, port := range ports {
 		for _, ip := range ips {
 			go func(ip string, port int) {
-				hp := fmt.Sprintf("%s:%d", ip, port)
+				hp := net.JoinHostPort(ip, strconv.Itoa(port))
 				conn, err := net.DialTimeout("tcp4", hp, 150*time.Millisecond)
 				if err == nil {
 					conn.Close()
@@ -355,7 +355,10 @@ func (a *App) probeKnownRendererPorts(ctx context.Context) *RendererInfo {
 	}
 	// Collect all TCP results (they complete in ~150ms regardless of count).
 	total := len(ports) * len(ips)
-	type aliveKey struct{ ip string; port int }
+	type aliveKey struct {
+		ip   string
+		port int
+	}
 	alive := make(map[aliveKey]bool, total)
 	for i := 0; i < total; i++ {
 		res := <-tcpCh
@@ -422,22 +425,29 @@ func (a *App) candidateRendererPorts() []int {
 	remembered := append([]int(nil), a.rendererPorts...)
 	a.rendererMu.RUnlock()
 
-	seen := make(map[int]bool, len(remembered)+4)
-	out := make([]int, 0, len(remembered)+4)
-	for _, p := range remembered {
-		if p > 0 && !seen[p] {
-			seen[p] = true
-			out = append(out, p)
+	seen := make(map[int]bool, len(remembered)+8)
+	out := make([]int, 0, 6)
+	add := func(p int) {
+		if p <= 0 || p > 65535 || seen[p] || len(out) >= 6 {
+			return
 		}
+		seen[p] = true
+		out = append(out, p)
 	}
+
+	// Ports that are actually LISTENing right now are the best candidates.
+	// mq_player rebinds monotonically (49494 -> 49495 -> 49496 -> ...), so after
+	// a few switches the remembered list is full of dead ports. Probing those
+	// first and capping the total at four made every newly bound port fall off
+	// the list, which is why a rotated renderer was sometimes only found by the
+	// much slower SSDP scan (field log 2026-11-16 11:28:05).
 	for _, p := range listeningPorts() {
-		if p >= 49000 && p <= 50000 && !seen[p] {
-			seen[p] = true
-			out = append(out, p)
+		if p >= 49000 && p <= 50000 {
+			add(p)
 		}
 	}
-	if len(out) > 4 {
-		out = out[:4]
+	for _, p := range remembered {
+		add(p)
 	}
 	return out
 }
@@ -487,7 +497,9 @@ func (a *App) discoverControlOnce(ctx context.Context) (string, error) {
 		}
 	}
 	if ip == "" {
-		return "", errors.New("请先连接 Wi-Fi")
+		// Fall back to loopback when Wi-Fi is off so locally downloaded
+		// episodes can still play via mq_player's loopback UPnP server.
+		ip = "127.0.0.1"
 	}
 
 	conn, err := net.ListenPacket("udp4", "0.0.0.0:0")
@@ -528,7 +540,8 @@ func (a *App) discoverControlOnce(ctx context.Context) (string, error) {
 			if len(parts) < 2 {
 				continue
 			}
-			u, err := url.Parse(strings.TrimSpace(parts[1]))
+			loc := localizeURL(strings.TrimSpace(parts[1]))
+			u, err := url.Parse(loc)
 			if err == nil && u.Hostname() == ip && u.Scheme == "http" {
 				return "http://" + u.Host + "/upnp/control/rendertransport1", nil
 			}
@@ -690,7 +703,7 @@ func (a *App) ssdpSearch(ctx context.Context) []ssdpResult {
 		}
 	}
 	if len(ips) == 0 {
-		ips = append(ips, net.IPv4zero)
+		ips = append(ips, net.IPv4(127, 0, 0, 1), net.IPv4zero)
 	}
 
 	ch := make(chan ssdpResult, 64)
@@ -1028,9 +1041,14 @@ func (a *App) soapAction(ctx context.Context, controlURL, serviceType, action st
 	return values, nil
 }
 
+var (
+	soapErrCodeRE = regexp.MustCompile(`(?s)<errorCode>\s*([0-9]+)\s*</errorCode>`)
+	soapErrDescRE = regexp.MustCompile(`(?s)<errorDescription>\s*([^<]+)\s*</errorDescription>`)
+)
+
 func soapFault(status int, body []byte) error {
-	code := regexp.MustCompile(`(?s)<errorCode>\s*([0-9]+)\s*</errorCode>`).FindSubmatch(body)
-	desc := regexp.MustCompile(`(?s)<errorDescription>\s*([^<]+)\s*</errorDescription>`).FindSubmatch(body)
+	code := soapErrCodeRE.FindSubmatch(body)
+	desc := soapErrDescRE.FindSubmatch(body)
 	msg := fmt.Sprintf("UPnP HTTP %d", status)
 	if len(code) > 0 {
 		msg += " errorCode=" + string(code[1])
@@ -1177,6 +1195,18 @@ func (a *App) SetVolume(volume int) error {
 	if volume > 100 {
 		volume = 100
 	}
+	if a.isNativeMode() {
+		ctx, cancel := context.WithTimeout(a.ctx, 3*time.Second)
+		defer cancel()
+		if err := a.nativeSetVolume(ctx, volume); err != nil {
+			return err
+		}
+		a.mu.Lock()
+		a.status.Volume = volume
+		a.mu.Unlock()
+		a.log.Infof("原生音量设置为 %d", volume)
+		return nil
+	}
 	ctx, ctxCancel := context.WithTimeout(a.ctx, 9*time.Second)
 	defer ctxCancel()
 	r, err := a.ensureRenderer(ctx, 5*time.Second)
@@ -1278,11 +1308,11 @@ func (a *App) statusPollLoop() {
 
 		// Record a conservative fallback before touching the renderer, so a
 		// port restart cannot lose the last known position.
-		if sess.Active && sess.MediaType == "podcast" && sess.StreamURL != "" {
-			fallback := a.session.estimate(now, st.Playing)
+		if st.Playing && sess.Active && sess.MediaType == "podcast" && sess.StreamURL != "" {
+			fallback := a.session.estimate(now, true)
 			if fallback >= 5 && !durationReachedEnd(fallback, sess.Duration) {
 				a.setBreakpoint(sess.StreamURL, sess.Title, fallback, sess.Duration, sess.Subtitle)
-				if now.Sub(lastBreakpointSave) > 10*time.Second {
+				if now.Sub(lastBreakpointSave) > 45*time.Second {
 					lastBreakpointSave = now
 					go a.saveBreakpoints()
 				}
@@ -1313,12 +1343,25 @@ func (a *App) statusPollLoop() {
 			continue
 		}
 
-		ctx, cancel := context.WithTimeout(a.ctx, 1800*time.Millisecond)
+		// mq_player's SOAP handler blocks while it opens or re-opens a stream, so
+		// a 1.8s deadline occasionally declared a healthy player dead and
+		// triggered port probing. Refused/404 ports still fail instantly, so the
+		// longer deadline only removes false alarms.
+		ctx, cancel := context.WithTimeout(a.ctx, 2500*time.Millisecond)
 		vals, err := a.getTransportInfo(ctx, r)
 		cancel()
 		if err != nil {
 			stoppedCount++
-			a.log.Warnf("查询播放器状态失败 (%d): %v", stoppedCount, err)
+			// One warning per outage is enough; the backoff already prevents a
+			// probe storm and the remaining lines would only fill the log.
+			if stoppedCount == 1 {
+				a.log.Warnf("查询播放器状态失败 (%d): %v", stoppedCount, err)
+				// One snapshot per outage tells us whether mq_player crashed or
+				// only stopped answering; the following lines are backoff noise.
+				a.logRendererOutage(r, err)
+			} else {
+				a.log.Debugf("查询播放器状态失败 (%d): %v", stoppedCount, err)
+			}
 			// A single probe of the known port range is much cheaper than a
 			// full SSDP scan and usually finds mq_player's new port at once.
 			if fresh := a.probeKnownRendererPorts(a.ctx); fresh != nil {
@@ -1380,6 +1423,14 @@ func (a *App) statusPollLoop() {
 			// mq_player usually reports RelTime=00:00:00 for network streams,
 			// mq_player usually reports RelTime=00:00:00 for network streams,
 			// so prefer the ALSA frame counter, then RelTime, then wall clock.
+			//
+			// The wall clock may only run after audio actually started: mq_player
+			// reports PLAYING while it is still buffering, so estimating during
+			// the pre-roll makes the UI count up and then snap back to 00:00 when
+			// the first PCM frames arrive.
+			if pcmOK || relPos > 0 {
+				a.session.markAudioStarted(now)
+			}
 			if state == "PLAYING" || state == "PAUSED_PLAYBACK" {
 				if pcmOK {
 					posSec = pcmPos
@@ -1387,18 +1438,18 @@ func (a *App) statusPollLoop() {
 				} else if relPos > 0 {
 					posSec = relPos
 					source = "reltime"
-				} else if sess.Active && sess.SeenPlaying {
+				} else if sess.Active && sess.AudioStarted {
 					posSec = a.session.estimate(now, state == "PLAYING")
 					source = "wall"
 				}
 			} else if relPos > 0 {
 				posSec = relPos
 				source = "reltime"
-			} else if sess.Active && sess.SeenPlaying {
+			} else if sess.Active && sess.AudioStarted {
 				posSec = a.session.estimate(now, false)
 				source = "wall-hold"
 			}
-		} else if sess.Active && sess.SeenPlaying {
+		} else if sess.Active && sess.AudioStarted {
 			posSec = a.session.estimate(now, false)
 			source = "wall-hold"
 		}
@@ -1508,7 +1559,7 @@ func (a *App) statusPollLoop() {
 				}
 			} else if posSec >= 5 {
 				a.setBreakpoint(sess.StreamURL, sess.Title, posSec, durSec, sess.Subtitle)
-				if now.Sub(lastBreakpointSave) > 10*time.Second {
+				if now.Sub(lastBreakpointSave) > 45*time.Second {
 					lastBreakpointSave = now
 					go a.saveBreakpoints()
 				}

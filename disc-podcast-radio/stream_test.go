@@ -4,10 +4,48 @@ import (
 	"bytes"
 	"context"
 	"net/http/httptest"
+	"os"
 	"sync/atomic"
 	"testing"
 	"time"
 )
+
+func TestBeginStreamSupersedesPrevious(t *testing.T) {
+	a := &App{log: NewLogger(os.DevNull)}
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+	seq1 := a.beginStream("tok", cancel1, false)
+	select {
+	case <-ctx1.Done():
+		t.Fatal("first stream canceled before a replacement arrived")
+	default:
+	}
+
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	seq2 := a.beginStream("tok", cancel2, false)
+	select {
+	case <-ctx1.Done():
+	case <-time.After(time.Second):
+		t.Fatal("previous stream was not canceled when the player reopened it")
+	}
+
+	// The stale handler finishing afterwards must not evict the live one.
+	a.endStream("tok", seq1)
+	a.streamMu.Lock()
+	_, present := a.streamCancels["tok"]
+	a.streamMu.Unlock()
+	if !present {
+		t.Fatal("stale endStream removed the newer handler")
+	}
+
+	a.endStream("tok", seq2)
+	select {
+	case <-ctx2.Done():
+		t.Fatal("endStream canceled the handler it belongs to")
+	default:
+	}
+}
 
 func TestCopyAndFlushBurstAndPacing(t *testing.T) {
 	// defaultBurstBytes + 24 KB test data
@@ -101,4 +139,30 @@ func TestDIDLMetadataTitleAndArtistMapping(t *testing.T) {
 	}
 }
 
-
+func TestBeginStreamConcurrentRangeAndCancelAll(t *testing.T) {
+	a := &App{}
+	var c1, c2, c3, c4 int
+	s1 := a.beginStream("tok", func() { c1++ }, true)
+	s2 := a.beginStream("tok", func() { c2++ }, true)
+	if c1 != 0 || c2 != 0 {
+		t.Fatalf("expected up to 2 concurrent range streams without cancel, got c1=%d c2=%d", c1, c2)
+	}
+	// Third concurrent Range stream evicts the oldest (s1).
+	s3 := a.beginStream("tok", func() { c3++ }, true)
+	if c1 != 1 || c2 != 0 || c3 != 0 {
+		t.Fatalf("expected oldest evicted on 3rd range stream, got c1=%d c2=%d c3=%d", c1, c2, c3)
+	}
+	a.endStream("tok", s1)
+	// Non-concurrent stream cancels all remaining active streams on the token.
+	_ = a.beginStream("tok", func() { c4++ }, false)
+	if c2 != 1 || c3 != 1 || c4 != 0 {
+		t.Fatalf("expected non-concurrent stream to cancel s2/s3, got c2=%d c3=%d c4=%d", c2, c3, c4)
+	}
+	// cancelAllActiveStreams cancels everything remaining.
+	a.cancelAllActiveStreams()
+	if c4 != 1 {
+		t.Fatalf("expected cancelAllActiveStreams to cancel s4, got c4=%d", c4)
+	}
+	a.endStream("tok", s2)
+	a.endStream("tok", s3)
+}

@@ -655,12 +655,27 @@ func (a *App) tfCardWatcherLoop() {
 	ticker := time.NewTicker(8 * time.Second)
 	defer ticker.Stop()
 
+	lastMount := findTFCardMount()
+
 	for {
 		select {
 		case <-a.ctx.Done():
 			return
 		case <-ticker.C:
 			mount := findTFCardMount()
+			if mount != lastMount {
+				lastMount = mount
+				invalidateTFCardMountCache()
+				go func() {
+					if mount != "" {
+						a.cleanupPartFiles()
+					}
+					a.syncDownloadedState()
+					a.exportEpisodesText()
+					a.exportDownloadsText()
+					a.exportDownloadStatus()
+				}()
+			}
 			if mount == "" {
 				continue
 			}

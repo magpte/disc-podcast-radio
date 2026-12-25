@@ -1,14 +1,11 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
-	"mime"
 	"net/http"
-	"path"
 	"runtime"
 	"strconv"
 	"strings"
@@ -21,44 +18,14 @@ type statusResponse struct {
 	RendererFound bool          `json:"renderer_found"`
 	RendererError string        `json:"renderer_error,omitempty"`
 	Renderer      *RendererInfo `json:"renderer,omitempty"`
-	Playlists     string        `json:"playlists_built,omitempty"`
 }
 
 func (a *App) RegisterRoutes(mux *http.ServeMux) {
-	mux.HandleFunc("/api/status", a.handleStatus)
-	mux.HandleFunc("/api/player/play", a.handlePlay)
-	mux.HandleFunc("/api/player/stop", a.handleStop)
-	mux.HandleFunc("/api/player/volume", a.handleVolume)
-	mux.HandleFunc("/api/player/seek", a.handleSeek)
-	mux.HandleFunc("/api/radio/list", a.handleRadioList)
-	mux.HandleFunc("/api/radio/add", a.handleRadioAdd)
-	mux.HandleFunc("/api/radio/delete", a.handleRadioDelete)
-	mux.HandleFunc("/api/radio/search", a.handleRadioSearch)
-	mux.HandleFunc("/api/podcast/list", a.handlePodcastList)
-	mux.HandleFunc("/api/podcast/subscribe", a.handlePodcastSubscribe)
-	mux.HandleFunc("/api/podcast/episodes", a.handlePodcastEpisodes)
-	mux.HandleFunc("/api/podcast/delete", a.handlePodcastDelete)
-	mux.HandleFunc("/api/podcast/download", a.handleDownload)
-	mux.HandleFunc("/api/downloads", a.handleDownloads)
-	mux.HandleFunc("/api/logs", a.handleLogs)
-	mux.HandleFunc("/api/logs/clear", a.handleLogsClear)
-	mux.HandleFunc("/api/debug", a.handleDebug)
-	mux.HandleFunc("/api/renderer/discover", a.handleRendererDiscover)
-	mux.HandleFunc("/api/renderer/wake", a.handleRendererWake)
-	mux.HandleFunc("/api/renderer", a.handleRenderer)
-	mux.HandleFunc("/api/renderer/probe", a.handleRendererProbe)
-	mux.HandleFunc("/api/diagnostics/renderer", a.handleRendererProbe)
-	mux.HandleFunc("/api/diagnostics/player-db", a.handlePlayerDB)
-	mux.HandleFunc("/api/playlists", a.handlePlaylists)
-	mux.HandleFunc("/api/playlists/build", a.handlePlaylistsBuild)
-	mux.HandleFunc("/api/health", a.handleHealth)
-	mux.HandleFunc("/api/version", a.handleVersion)
-	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusNotFound, map[string]interface{}{"success": false, "error": "接口不存在: " + r.URL.Path})
-	})
 	mux.HandleFunc("/audio/", a.handleAudio)
-	mux.HandleFunc("/cover.jpg", a.handleCover)
-	mux.HandleFunc("/", a.handleStatic)
+	mux.HandleFunc("/api/health", a.handleHealth)
+	if !a.isNativeMode() {
+		mux.HandleFunc("/cover.jpg", a.handleCover)
+	}
 }
 
 // --- Helpers ---
@@ -96,15 +63,11 @@ func (a *App) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	st := a.getStatus()
 	rd, rerr, _ := a.rendererSnapshot()
-	a.mu.RLock()
-	built := a.playlistsBuilt
-	a.mu.RUnlock()
 	writeJSON(w, http.StatusOK, statusResponse{
 		PlayerStatus:  st,
-		RendererFound: rd != nil,
+		RendererFound: a.isNativeMode() || rd != nil,
 		RendererError: rerr,
 		Renderer:      rd,
-		Playlists:     built,
 	})
 }
 
@@ -148,6 +111,28 @@ func (a *App) handlePlay(w http.ResponseWriter, r *http.Request) {
 
 	a.playInBackground(streamURL, body.Title, body.Subtitle, body.Cover, body.Type, "api-play")
 	writeJSON(w, http.StatusOK, map[string]interface{}{"success": true, "status": st})
+}
+
+func (a *App) handlePause(w http.ResponseWriter, r *http.Request) {
+	if !onlyMethods(w, r, http.MethodPost) {
+		return
+	}
+	if err := a.PausePlay(); err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]interface{}{"success": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"success": true, "status": a.getStatus()})
+}
+
+func (a *App) handleResume(w http.ResponseWriter, r *http.Request) {
+	if !onlyMethods(w, r, http.MethodPost) {
+		return
+	}
+	if err := a.ResumePlay(); err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]interface{}{"success": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"success": true, "status": a.getStatus()})
 }
 
 func (a *App) handleStop(w http.ResponseWriter, r *http.Request) {
@@ -445,6 +430,9 @@ func (a *App) handlePodcastEpisodes(w http.ResponseWriter, r *http.Request) {
 	if feed.Episodes == nil {
 		feed.Episodes = []PodcastItem{}
 	}
+	for i := range feed.Episodes {
+		feed.Episodes[i].Downloaded = a.episodeDownloaded(feed.Title, feed.Episodes[i].Title, feed.Episodes[i].AudioURL)
+	}
 	writeJSON(w, http.StatusOK, feed)
 }
 
@@ -524,6 +512,81 @@ func (a *App) handleDownloads(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+func (a *App) handleDownloadBatch(w http.ResponseWriter, r *http.Request) {
+	if !onlyMethods(w, r, http.MethodPost) {
+		return
+	}
+	var body struct {
+		PodcastTitle string `json:"podcast_title"`
+		Items        []struct {
+			EpisodeID    string `json:"episode_id"`
+			Title        string `json:"title"`
+			AudioURL     string `json:"audio_url"`
+			PodcastTitle string `json:"podcast_title"`
+		} `json:"items"`
+	}
+	if err := readJSON(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"success": false, "error": "请求 JSON 无效"})
+		return
+	}
+	queued := 0
+	for _, item := range body.Items {
+		if err := validateHTTPURL(item.AudioURL); err != nil || looksLikeHLSURL(item.AudioURL) {
+			continue
+		}
+		feedTitle := item.PodcastTitle
+		if feedTitle == "" {
+			feedTitle = body.PodcastTitle
+		}
+		if feedTitle == "" {
+			feedTitle = "未命名播客"
+		}
+		epTitle := item.Title
+		if epTitle == "" {
+			epTitle = "未命名单集"
+		}
+		a.DownloadEpisode(feedTitle, epTitle, item.AudioURL, item.EpisodeID)
+		queued++
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"success": true, "queued": queued})
+}
+
+func (a *App) handleDownloadDelete(w http.ResponseWriter, r *http.Request) {
+	if !onlyMethods(w, r, http.MethodPost) {
+		return
+	}
+	var body struct {
+		PodcastTitle string `json:"podcast_title"`
+		Title        string `json:"title"`
+		AudioURL     string `json:"audio_url"`
+		LocalPath    string `json:"local_path"`
+	}
+	if err := readJSON(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"success": false, "error": "请求 JSON 无效"})
+		return
+	}
+	if err := a.DeleteDownloadedEpisode(body.PodcastTitle, body.Title, body.AudioURL, body.LocalPath); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"success": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"success": true})
+}
+
+func (a *App) handleOfflineDownloads(w http.ResponseWriter, r *http.Request) {
+	if !onlyMethods(w, r, http.MethodGet) {
+		return
+	}
+	items := a.scanDownloadedEpisodes()
+	if items == nil {
+		items = []DownloadedEpisode{}
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"items":        items,
+		"count":        len(items),
+		"download_dir": a.downloadDir(),
+	})
+}
+
 // --- Logs / debug ---
 
 func (a *App) handleLogs(w http.ResponseWriter, r *http.Request) {
@@ -560,16 +623,12 @@ func (a *App) handleDebug(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	st := a.getStatus()
-	renderer, rerr, checked := a.rendererSnapshot()
+	renderer, rerr, _ := a.rendererSnapshot()
 	a.mu.RLock()
 	stationCount := len(a.stations)
 	mediaCount := len(a.media)
 	downloadCount := len(a.downloads)
-	lastProbe := a.lastProbe
 	lastStreamError := a.lastStreamError
-	playlistFiles := append([]string(nil), a.playlistFiles...)
-	playlistsBuilt := a.playlistsBuilt
-	playlistError := a.playlistLastErr
 	a.mu.RUnlock()
 
 	feedCache := make(map[string]interface{})
@@ -583,230 +642,40 @@ func (a *App) handleDebug(w http.ResponseWriter, r *http.Request) {
 	}
 	a.feedMu.Unlock()
 
-	playlists := playlistFiles
-	if len(playlists) > 120 {
-		playlists = playlists[:120]
+	playerMode := "upnp"
+	if a.isNativeMode() {
+		playerMode = "native"
 	}
 	out := map[string]interface{}{
-		"version":             appVersion,
-		"go_version":          runtime.Version(),
-		"started_at":          a.start.Format("2006-01-02 15:04:05"),
-		"uptime_seconds":      int64(time.Since(a.start).Seconds()),
-		"data_dir":            a.dataDir,
-		"port":                a.port,
-		"log_file":            a.log.File(),
-		"goroutines":          runtime.NumGoroutine(),
-		"status":              st,
-		"renderer_found":      renderer != nil,
-		"renderer":            renderer,
-		"renderer_error":      rerr,
-		"renderer_checked":    checked.Format("2006-01-02 15:04:05"),
-		"renderer_override":   a.rendererOverride(),
-		"placeholder_root":    a.placeholderRoot(),
-		"placeholder_count":   a.placeholderCount(),
-		"stations":            stationCount,
-		"podcasts":            a.podcastSummaries(),
-		"feed_cache":          feedCache,
-		"media_tokens":        mediaCount,
-		"downloads":           downloadCount,
-		"active_streams":      atomic.LoadInt32(&a.activeStreams),
-		"last_probe":          lastProbe,
-		"last_stream_error":   lastStreamError,
-		"playlist_root":       a.playlistRoot,
-		"playlists_built":     playlistsBuilt,
-		"playlist_error":      playlistError,
-		"playlist_file_count": len(playlistFiles),
-		"playlist_files":      playlists,
+		"version":           appVersion,
+		"go_version":        runtime.Version(),
+		"player_mode":       playerMode,
+		"started_at":        a.start.Format("2006-01-02 15:04:05"),
+		"uptime_seconds":    int64(time.Since(a.start).Seconds()),
+		"data_dir":          a.dataDir,
+		"port":              a.port,
+		"log_file":          a.log.File(),
+		"goroutines":        runtime.NumGoroutine(),
+		"status":            st,
+		"renderer_found":    a.isNativeMode() || renderer != nil,
+		"renderer":          renderer,
+		"renderer_error":    rerr,
+		"stations":          stationCount,
+		"podcasts":          a.podcastSummaries(),
+		"feed_cache":        feedCache,
+		"media_tokens":      mediaCount,
+		"downloads":         downloadCount,
+		"active_streams":    atomic.LoadInt32(&a.activeStreams),
+		"last_stream_error": lastStreamError,
+	}
+	if a.isNativeMode() {
+		out["native_sock"] = a.nativeSockPath()
 	}
 	writeJSON(w, http.StatusOK, out)
 }
 
-func (a *App) handleRenderer(w http.ResponseWriter, r *http.Request) {
-	switch r.Method {
-	case http.MethodGet:
-		renderer, rerr, checked := a.rendererSnapshot()
-		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"success":           renderer != nil,
-			"renderer":          renderer,
-			"renderer_error":    rerr,
-			"renderer_checked":  checked.Format("2006-01-02 15:04:05"),
-			"renderer_override": a.rendererOverride(),
-		})
-	case http.MethodPost:
-		var body struct {
-			Location string `json:"location"`
-			URL      string `json:"url"`
-		}
-		if err := readJSON(r, &body); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"success": false, "error": "请求 JSON 无效: " + err.Error()})
-			return
-		}
-		location := strings.TrimSpace(body.Location)
-		if location == "" {
-			location = strings.TrimSpace(body.URL)
-		}
-		if location == "" {
-			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"success": false, "error": "缺少播放器地址 location"})
-			return
-		}
-		if !strings.Contains(location, "://") {
-			location = "http://" + location
-		}
-		if err := validateHTTPURL(location); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"success": false, "error": err.Error()})
-			return
-		}
-		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
-		candidates := []rendererCandidate{{URL: location, Source: "manual", Timeout: 3 * time.Second, Priority: 0}}
-		rd, attempts := a.probeRendererCandidates(ctx, candidates, false)
-		cancel()
-		if rd == nil {
-			writeJSON(w, http.StatusBadGateway, map[string]interface{}{
-				"success":  false,
-				"error":    "无法连接该播放器地址: " + rendererAttemptSummary(attempts, location),
-				"attempts": attempts,
-			})
-			return
-		}
-		if err := a.setRendererOverride(location); err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]interface{}{"success": false, "error": "保存设置失败: " + err.Error()})
-			return
-		}
-		a.setRenderer(rd)
-		a.log.Infof("已保存手动播放器地址: %s (%s)", location, rd.ControlURL)
-		writeJSON(w, http.StatusOK, map[string]interface{}{"success": true, "renderer": rd, "renderer_override": location})
-	case http.MethodDelete:
-		if err := a.setRendererOverride(""); err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]interface{}{"success": false, "error": "保存设置失败: " + err.Error()})
-			return
-		}
-		a.log.Infof("已清除手动播放器地址，恢复自动发现")
-		writeJSON(w, http.StatusOK, map[string]interface{}{"success": true, "renderer_override": ""})
-	default:
-		onlyMethods(w, r, http.MethodGet, http.MethodPost, http.MethodDelete)
-	}
-}
-
-func (a *App) handleRendererProbe(w http.ResponseWriter, r *http.Request) {
-	if !onlyMethods(w, r, http.MethodGet) {
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 16*time.Second)
-	defer cancel()
-	d := a.runRendererDiagnostics(ctx)
-	a.saveRendererDiagnostics(d)
-	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"success":        d.Renderer != nil,
-		"renderer_found": d.Renderer != nil,
-		"diagnostics":    d,
-		"renderer":       d.Renderer,
-		"renderer_error": d.RendererError,
-	})
-}
-
-func (a *App) handlePlayerDB(w http.ResponseWriter, r *http.Request) {
-	if !onlyMethods(w, r, http.MethodGet) {
-		return
-	}
-	info := a.exportPlayerDB()
-	if r.URL.Query().Get("download") == "1" {
-		if info.CopiedTo == "" {
-			writeJSON(w, http.StatusNotFound, map[string]interface{}{"success": false, "error": info.Error, "database": info})
-			return
-		}
-		w.Header().Set("Content-Disposition", `attachment; filename="song.db"`)
-		http.ServeFile(w, r, info.CopiedTo)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]interface{}{"success": info.Exists, "database": info})
-}
-
-func (a *App) handleRendererDiscover(w http.ResponseWriter, r *http.Request) {
-	if !onlyMethods(w, r, http.MethodPost) {
-		return
-	}
-	// Attempt to wake mq_player into DLNA mode before scanning
-	if err := a.wakePlayerDLNA(); err != nil {
-		a.log.Warnf("handleRendererDiscover 唤醒 mq_player: %v", err)
-	}
-	time.Sleep(600 * time.Millisecond)
-
-	ctx, cancel := context.WithTimeout(r.Context(), 14*time.Second)
-	defer cancel()
-	rd, err := a.discoverRenderer(ctx)
-	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]interface{}{"success": false, "error": err.Error(), "renderer": a.currentRenderer()})
-		return
-	}
-	a.setRenderer(rd)
-	writeJSON(w, http.StatusOK, map[string]interface{}{"success": true, "renderer": rd})
-}
-
-func (a *App) handleRendererWake(w http.ResponseWriter, r *http.Request) {
-	if !onlyMethods(w, r, http.MethodPost, http.MethodGet) {
-		return
-	}
-	err := a.wakePlayerDLNA()
-	time.Sleep(700 * time.Millisecond)
-	ctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
-	defer cancel()
-	rd, discErr := a.discoverRenderer(ctx)
-	if rd != nil {
-		a.setRenderer(rd)
-	}
-	var discErrStr string
-	if discErr != nil {
-		discErrStr = discErr.Error()
-	}
-	var wakeErrStr string
-	if err != nil {
-		wakeErrStr = err.Error()
-	}
-	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"success":        rd != nil || err == nil,
-		"wake_sent":      err == nil,
-		"wake_error":     wakeErrStr,
-		"renderer_found": rd != nil,
-		"renderer":       rd,
-		"discover_error": discErrStr,
-		"mqueue_player":  checkMQueuePlayer(),
-	})
-}
-
-func (a *App) handlePlaylists(w http.ResponseWriter, r *http.Request) {
-	if !onlyMethods(w, r, http.MethodGet) {
-		return
-	}
-	a.mu.RLock()
-	files := append([]string(nil), a.playlistFiles...)
-	built := a.playlistsBuilt
-	lastErr := a.playlistLastErr
-	a.mu.RUnlock()
-	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"root":              a.playlistRoot,
-		"built":             built,
-		"count":             len(files),
-		"files":             files,
-		"error":             lastErr,
-		"download_dir":      a.downloadDir(),
-		"placeholder_root":  a.placeholderRoot(),
-		"placeholder_count": a.placeholderCount(),
-	})
-}
-
-func (a *App) handlePlaylistsBuild(w http.ResponseWriter, r *http.Request) {
-	if !onlyMethods(w, r, http.MethodPost) {
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"success": true,
-		"message": "已完全切换为原生流媒体屏幕UI模式，无需向TF卡生成M3U播放列表与占位音频",
-		"count":   0,
-	})
-}
-
 func (a *App) rebuildPlaylistsSafe(reason string) {
-	// 已切换为流媒体原生UI选择模式，避免向脆弱的 FAT32 TF 卡频繁写入占位符与播放列表
+	// 已切换为原生播放模式，避免向 FAT32 TF 卡写入占位符与播放列表
 }
 
 func (a *App) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -823,61 +692,7 @@ func parseInt(s string) (int, error) {
 	return n, err
 }
 
-// --- Static web UI ---
-
-func (a *App) handleStatic(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	clean := path.Clean("/" + strings.TrimPrefix(r.URL.Path, "/"))
-	if strings.Contains(clean, "..") {
-		http.NotFound(w, r)
-		return
-	}
-	name := strings.TrimPrefix(clean, "/")
-	if name == "" || name == "." {
-		name = "index.html"
-	}
-	if name == "favicon.ico" {
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	data, err := webFS.ReadFile("web/" + name)
-	if err != nil {
-		if !strings.Contains(name, ".") {
-			name = "index.html"
-			data, err = webFS.ReadFile("web/index.html")
-		}
-		if err != nil {
-			http.NotFound(w, r)
-			return
-		}
-	}
-	ext := strings.ToLower(path.Ext(name))
-	ct := mime.TypeByExtension(ext)
-	switch ext {
-	case ".html":
-		ct = "text/html; charset=utf-8"
-	case ".js":
-		ct = "application/javascript; charset=utf-8"
-	case ".css":
-		ct = "text/css; charset=utf-8"
-	case ".svg":
-		ct = "image/svg+xml"
-	case ".json":
-		ct = "application/json; charset=utf-8"
-	}
-	if ct == "" {
-		ct = "application/octet-stream"
-	}
-	w.Header().Set("Content-Type", ct)
-	if ext == ".html" || ext == ".js" || ext == ".css" {
-		w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
-	}
-	http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(data))
-}
+// --- Local cover fallback ---
 
 func (a *App) handleCover(w http.ResponseWriter, r *http.Request) {
 	a.currentCoverMu.RLock()
@@ -887,10 +702,8 @@ func (a *App) handleCover(w http.ResponseWriter, r *http.Request) {
 	if len(data) == 0 {
 		a.mu.RLock()
 		mediaType := a.status.Type
-		title := a.status.Title
-		subTitle := a.status.SubTitle
 		a.mu.RUnlock()
-		data = defaultCoverJPEG(mediaType, title, subTitle)
+		data = cachedDefaultCover(mediaType)
 	}
 
 	w.Header().Set("Content-Type", "image/jpeg")

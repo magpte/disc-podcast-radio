@@ -111,6 +111,9 @@ func readPCMObservation(preferred string) pcmObservation {
 	for _, dir := range candidates {
 		consider(dir)
 	}
+	if best.Valid && best.State == "RUNNING" {
+		return best
+	}
 	if matches, err := filepath.Glob("/proc/asound/card*/pcm*p/sub*/status"); err == nil {
 		for _, statusPath := range matches {
 			consider(filepath.Dir(statusPath))
@@ -280,35 +283,37 @@ func (c *pcmClock) position(state string) (int, bool) {
 }
 
 type sessionSnapshot struct {
-	Active      bool
-	MediaType   string
-	StreamURL   string
-	Title       string
-	Subtitle    string
-	Base        int
-	Duration    int
-	LastPos     int
-	SeenPlaying bool
-	Paused      bool
-	EOF         bool
-	LastUpdate  time.Time
+	Active       bool
+	MediaType    string
+	StreamURL    string
+	Title        string
+	Subtitle     string
+	Base         int
+	Duration     int
+	LastPos      int
+	SeenPlaying  bool
+	AudioStarted bool
+	Paused       bool
+	EOF          bool
+	LastUpdate   time.Time
 }
 
 type playbackSession struct {
 	mu sync.Mutex
 
-	active      bool
-	mediaType   string
-	streamURL   string
-	title       string
-	subtitle    string
-	base        int
-	duration    int
-	lastPos     int
-	seenPlaying bool
-	paused      bool
-	eof         bool
-	lastUpdate  time.Time
+	active       bool
+	mediaType    string
+	streamURL    string
+	title        string
+	subtitle     string
+	base         int
+	duration     int
+	lastPos      int
+	seenPlaying  bool
+	audioStarted bool
+	paused       bool
+	eof          bool
+	lastUpdate   time.Time
 }
 
 func (s *playbackSession) start(mediaType, streamURL, title, subtitle string, base, duration int) {
@@ -325,6 +330,7 @@ func (s *playbackSession) start(mediaType, streamURL, title, subtitle string, ba
 	s.duration = duration
 	s.lastPos = base
 	s.seenPlaying = false
+	s.audioStarted = false
 	s.paused = false
 	s.eof = false
 	s.lastUpdate = time.Now()
@@ -352,6 +358,25 @@ func (s *playbackSession) markPlaying(now time.Time) {
 		s.paused = false
 		s.lastUpdate = now
 		s.lastPos = s.base
+	}
+	s.mu.Unlock()
+}
+
+// markAudioStarted records that the renderer has produced its first media
+// clock tick (ALSA frames or a real RelTime) for this session.
+//
+// mq_player reports PLAYING as soon as it accepts the Play command, while it is
+// still connecting and buffering the network stream. The wall-clock fallback in
+// estimate() must stay frozen until audio really starts, otherwise the progress
+// bar counts up during the pre-roll and then snaps back to 00:00 the moment the
+// decoder opens the PCM device.
+func (s *playbackSession) markAudioStarted(now time.Time) {
+	s.mu.Lock()
+	if s.active && !s.audioStarted {
+		s.audioStarted = true
+		// Restart the wall clock from this instant so the buffering window is
+		// never added to the estimate.
+		s.lastUpdate = now
 	}
 	s.mu.Unlock()
 }
@@ -398,6 +423,16 @@ func (s *playbackSession) setDuration(duration int) {
 	s.mu.Unlock()
 }
 
+// activeWithin reports whether the session is playing and has been updated by
+// the status loop within window. A renderer that died leaves active=true (and
+// possibly status.Playing=true) behind; the stale lastUpdate is what tells the
+// two cases apart so background feed refreshes can resume.
+func (s *playbackSession) activeWithin(now time.Time, window time.Duration) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.active && !s.paused && !s.eof && !s.lastUpdate.IsZero() && now.Sub(s.lastUpdate) < window
+}
+
 func (s *playbackSession) estimate(now time.Time, playing bool) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -405,7 +440,7 @@ func (s *playbackSession) estimate(now time.Time, playing bool) int {
 		return 0
 	}
 	pos := s.lastPos
-	if s.seenPlaying && playing && !s.paused && !s.lastUpdate.IsZero() {
+	if s.seenPlaying && s.audioStarted && playing && !s.paused && !s.lastUpdate.IsZero() {
 		pos += int(now.Sub(s.lastUpdate).Seconds())
 	}
 	if pos < 0 {
@@ -421,36 +456,38 @@ func (s *playbackSession) snapshot() sessionSnapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return sessionSnapshot{
-		Active:      s.active,
-		MediaType:   s.mediaType,
-		StreamURL:   s.streamURL,
-		Title:       s.title,
-		Subtitle:    s.subtitle,
-		Base:        s.base,
-		Duration:    s.duration,
-		LastPos:     s.lastPos,
-		SeenPlaying: s.seenPlaying,
-		Paused:      s.paused,
-		EOF:         s.eof,
-		LastUpdate:  s.lastUpdate,
+		Active:       s.active,
+		MediaType:    s.mediaType,
+		StreamURL:    s.streamURL,
+		Title:        s.title,
+		Subtitle:     s.subtitle,
+		Base:         s.base,
+		Duration:     s.duration,
+		LastPos:      s.lastPos,
+		SeenPlaying:  s.seenPlaying,
+		AudioStarted: s.audioStarted,
+		Paused:       s.paused,
+		EOF:          s.eof,
+		LastUpdate:   s.lastUpdate,
 	}
 }
 
 func (s *playbackSession) stop() sessionSnapshot {
 	s.mu.Lock()
 	snap := sessionSnapshot{
-		Active:      s.active,
-		MediaType:   s.mediaType,
-		StreamURL:   s.streamURL,
-		Title:       s.title,
-		Subtitle:    s.subtitle,
-		Base:        s.base,
-		Duration:    s.duration,
-		LastPos:     s.lastPos,
-		SeenPlaying: s.seenPlaying,
-		Paused:      s.paused,
-		EOF:         s.eof,
-		LastUpdate:  s.lastUpdate,
+		Active:       s.active,
+		MediaType:    s.mediaType,
+		StreamURL:    s.streamURL,
+		Title:        s.title,
+		Subtitle:     s.subtitle,
+		Base:         s.base,
+		Duration:     s.duration,
+		LastPos:      s.lastPos,
+		SeenPlaying:  s.seenPlaying,
+		AudioStarted: s.audioStarted,
+		Paused:       s.paused,
+		EOF:          s.eof,
+		LastUpdate:   s.lastUpdate,
 	}
 	s.active = false
 	s.mu.Unlock()

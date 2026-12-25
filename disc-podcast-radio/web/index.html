@@ -76,9 +76,6 @@
         <div class="category-chips" id="radio-categories">
           <button class="chip active" data-cat="全部">全部</button>
         </div>
-        <div class="on-device-tip">
-          TF 卡【流媒体下载/网络电台】已按分类生成 M3U，可直接在播放器本地浏览；播客在【流媒体下载/播客】。
-        </div>
       </div>
 
       <section class="section-title">
@@ -147,20 +144,7 @@
       </section>
       <div class="diag-actions">
         <button class="btn-primary" id="diag-refresh-btn">刷新状态</button>
-        <button class="btn-secondary" id="diag-discover-btn">重新发现播放器</button>
-        <button class="btn-secondary" id="diag-probe-btn">深度检测播放器</button>
-        <button class="btn-secondary" id="diag-playlists-btn">重建播放列表</button>
-        <button class="btn-secondary" id="diag-db-btn">导出播放器数据库</button>
         <button class="btn-secondary" id="diag-copy-btn">复制诊断</button>
-      </div>
-      <div class="renderer-override">
-        <div class="renderer-override-text">
-          <label for="renderer-location">播放器地址（留空自动发现）</label>
-          <span>一般填 http://127.0.0.1:1286/description.xml；也可填 http://设备IP:1286/。</span>
-        </div>
-        <input id="renderer-location" type="text" autocomplete="off" placeholder="http://127.0.0.1:1286/description.xml">
-        <button class="btn-secondary" id="renderer-save-btn">保存并连接</button>
-        <button class="btn-secondary" id="renderer-clear-btn">恢复自动发现</button>
       </div>
       <div class="debug-summary" id="debug-summary">
         <span class="diag-badge">正在读取…</span>
@@ -168,7 +152,7 @@
       <div class="diag-grid">
         <div class="diag-panel">
           <h3>调试状态 JSON</h3>
-          <pre class="debug-json" id="debug-json">点击「刷新状态」读取播放器、代理、播放列表和缓存信息。</pre>
+          <pre class="debug-json" id="debug-json">点击「刷新状态」读取运行状态、媒体缓存和日志信息。</pre>
         </div>
         <div class="diag-panel">
           <div class="logs-header">
@@ -187,12 +171,12 @@
           </div>
           <div class="logs-meta" id="logs-meta"></div>
           <div class="logs-list" id="logs-list">
-            <div class="empty-state"><p>暂无日志</p><span>播放或发现播放器时会产生日志</span></div>
+            <div class="empty-state"><p>暂无日志</p><span>播放或刷新订阅时会产生日志</span></div>
           </div>
         </div>
       </div>
       <div class="on-device-tip">
-        若播放器找不到刚生成的目录，请在播放器里重新扫描 TF 卡或重启一次。日志同时写入服务数据目录的 service.log。
+        日志同时写入 TF 卡应用数据目录（或服务数据目录）的日志文件。
       </div>
     </main>
 

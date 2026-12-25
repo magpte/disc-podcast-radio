@@ -1,0 +1,572 @@
+#include "audio_out.h"
+
+#include <asoundlib.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <sound/asound.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "app.h"
+#include "disc_hw.h"
+
+#define CHANNELS 2U
+#define BT_OPEN_ATTEMPTS 20
+#define BT_OPEN_DELAY_US 200000
+#define BT_LATENCY_US 300000
+#define BT_WRITE_RETRIES 10
+#define BT_WRITE_DELAY_US 20000
+#define BT_WRITE_WAIT_MS 50
+#define BT_WRITE_STALL_TIMEOUT_MS 2000ULL
+#define BT_RAMP_FRAMES 384U
+#define BT_SCALE_CHUNK 512U
+
+/* Perceptual BT curve: v=0 mute, v=1..120 spans -40.0 dB .. 0.0 dB (~0.336 dB/step), max 1.0 (zero clipping) */
+static const uint32_t bt_gain_q16[APP_VOLUME_MAX + 1] = {
+    0, 655, 681, 708, 736, 765, 795, 827, 859, 893, 928, 965, 1003, 1043, 1084, 1127,
+    1171, 1217, 1265, 1315, 1367, 1421, 1477, 1535, 1596, 1659, 1724, 1792, 1863, 1937, 2013, 2093,
+    2175, 2261, 2350, 2443, 2539, 2640, 2744, 2852, 2964, 3081, 3203, 3329, 3461, 3597, 3739, 3887,
+    4040, 4200, 4365, 4537, 4717, 4903, 5096, 5297, 5506, 5723, 5949, 6184, 6428, 6682, 6945, 7219,
+    7504, 7800, 8108, 8428, 8761, 9106, 9466, 9839, 10227, 10631, 11050, 11486, 11939, 12411, 12900, 13409,
+    13938, 14488, 15060, 15654, 16272, 16914, 17581, 18275, 18996, 19746, 20525, 21335, 22176, 23051, 23961, 24906,
+    25889, 26911, 27973, 29076, 30224, 31416, 32656, 33944, 35284, 36676, 38123, 39627, 41191, 42816, 44505, 46261,
+    48087, 49984, 51956, 54007, 56137, 58353, 60655, 63048, 65536
+};
+
+typedef struct {
+    void *library;
+    int (*pcm_open)(void **pcm, const char *name, int stream, int mode);
+    int (*pcm_set_params)(void *pcm, int format, int access, unsigned int channels,
+                          unsigned int rate, int soft_resample, unsigned int latency);
+    long (*pcm_writei)(void *pcm, const void *buffer, unsigned long frames);
+    int (*pcm_wait)(void *pcm, int timeout);
+    int (*pcm_prepare)(void *pcm);
+    int (*pcm_start)(void *pcm);
+    int (*pcm_drain)(void *pcm);
+    int (*pcm_drop)(void *pcm);
+    int (*pcm_close)(void *pcm);
+} alsa_api;
+
+enum {
+    ALSA_STREAM_PLAYBACK = 0,
+    ALSA_OPEN_NONBLOCK = 1,
+    ALSA_ACCESS_RW_INTERLEAVED = 3,
+    ALSA_FORMAT_S32_LE = 10,
+};
+
+struct audio_out {
+    bool bluetooth;
+    unsigned int rate;
+    unsigned int version;
+    unsigned int write_calls;
+    unsigned int zero_returns;
+    unsigned int pos_returns;
+    unsigned int xrun_recoveries;
+    unsigned int total_xruns;
+    uint32_t bt_cur_gain_q16;
+    bool bt_gain_init;
+    struct pcm *local;
+    void *remote;
+};
+
+static uint64_t audio_out_monotonic_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+}
+
+static alsa_api alsa;
+static pthread_mutex_t route_lock = PTHREAD_MUTEX_INITIALIZER;
+static char route_address[18];
+static unsigned int route_version;
+static unsigned int local_card = DISC_HW_PCM_CARD;
+static unsigned int local_device = DISC_HW_PCM_DEVICE;
+
+static bool load_alsa(void)
+{
+    if (alsa.library)
+        return true;
+
+    void *library = dlopen("libasound.so.2", RTLD_NOW | RTLD_LOCAL);
+    if (!library) {
+        app_logf("audio_out", "Load libasound: %s", dlerror());
+        return false;
+    }
+
+    alsa.pcm_open = dlsym(library, "snd_pcm_open");
+    alsa.pcm_set_params = dlsym(library, "snd_pcm_set_params");
+    alsa.pcm_writei = dlsym(library, "snd_pcm_writei");
+    alsa.pcm_wait = dlsym(library, "snd_pcm_wait");
+    alsa.pcm_prepare = dlsym(library, "snd_pcm_prepare");
+    alsa.pcm_start = dlsym(library, "snd_pcm_start");
+    alsa.pcm_drain = dlsym(library, "snd_pcm_drain");
+    alsa.pcm_drop = dlsym(library, "snd_pcm_drop");
+    alsa.pcm_close = dlsym(library, "snd_pcm_close");
+    if (!alsa.pcm_open || !alsa.pcm_set_params || !alsa.pcm_writei ||
+        !alsa.pcm_prepare || !alsa.pcm_start || !alsa.pcm_drain || !alsa.pcm_drop || !alsa.pcm_close) {
+        app_logf("audio_out", "libasound missing PCM symbols");
+        dlclose(library);
+        memset(&alsa, 0, sizeof(alsa));
+        return false;
+    }
+    if (!alsa.pcm_wait)
+        app_logf("audio_out", "libasound missing snd_pcm_wait; using sleep fallback");
+    alsa.library = library;
+    return true;
+}
+
+static void *open_bluetooth(const char *address, unsigned int rate, unsigned int expected_version,
+                            audio_out_abort_fn abort_cb, void *abort_ctx)
+{
+    char name[96];
+    snprintf(name, sizeof(name), "bluealsa:SRV=org.bluealsa,DEV=%s,PROFILE=a2dp", address);
+    if (!load_alsa())
+        return NULL;
+
+    int result = -EINVAL;
+    for (unsigned int attempt = 0; attempt < BT_OPEN_ATTEMPTS; ++attempt) {
+        if (audio_out_route_version() != expected_version || (abort_cb && abort_cb(abort_ctx)))
+            return NULL;
+        void *pcm = NULL;
+        result = alsa.pcm_open(&pcm, name, ALSA_STREAM_PLAYBACK, ALSA_OPEN_NONBLOCK);
+        if (result == 0) {
+            result = alsa.pcm_set_params(pcm, ALSA_FORMAT_S32_LE, ALSA_ACCESS_RW_INTERLEAVED,
+                                         CHANNELS, rate, 1, BT_LATENCY_US);
+            if (result == 0) {
+                app_logf("audio_out", "Output: Bluetooth %s (nonblock)", address);
+                return pcm;
+            }
+            app_logf("audio_out", "Configure BT PCM %u Hz: %s", rate, strerror(-result));
+            alsa.pcm_close(pcm);
+            return NULL;
+        }
+        for (int w = 0; w < 4; ++w) {
+            if (audio_out_route_version() != expected_version || (abort_cb && abort_cb(abort_ctx)))
+                return NULL;
+            usleep(BT_OPEN_DELAY_US / 4);
+        }
+    }
+    app_logf("audio_out", "Open BT PCM %u Hz failed: %s", rate, strerror(-result));
+    return NULL;
+}
+
+static struct pcm *open_local_impl(unsigned int rate, bool log_open)
+{
+    struct pcm_config config = {
+        .channels = CHANNELS,
+        .rate = rate,
+        .period_size = rate / 50,
+        .period_count = 8,
+        .format = PCM_FORMAT_S32_LE,
+        .start_threshold = (rate / 50) * 3,
+    };
+    struct pcm *pcm = pcm_open(local_card, local_device, PCM_OUT | PCM_NORESTART, &config);
+    if (pcm && pcm_is_ready(pcm)) {
+        int pfd = pcm_get_file_descriptor(pcm);
+        if (pfd >= 0)
+            (void)fcntl(pfd, F_SETFD, FD_CLOEXEC);
+        if (log_open)
+            app_logf("audio_out", "Output: hw:%u,%u (%u Hz)", local_card, local_device, rate);
+        return pcm;
+    }
+    app_logf("audio_out", "Open hw:%u,%u failed: %s", local_card, local_device,
+             pcm ? pcm_get_error(pcm) : "ENOMEM");
+    if (pcm)
+        pcm_close(pcm);
+    return NULL;
+}
+
+static struct pcm *open_local(unsigned int rate)
+{
+    return open_local_impl(rate, true);
+}
+
+static int write_local(audio_out *out, const int32_t *frames, unsigned int count)
+{
+    unsigned int xrun_retries = 0;
+    while (count) {
+        out->write_calls++;
+        int written = pcm_writei(out->local, frames, count);
+        if (written == -EPIPE && xrun_retries++ < 2) {
+            out->xrun_recoveries++;
+            out->total_xruns++;
+            uint64_t t0 = audio_out_monotonic_ms();
+            pcm_close(out->local);
+            out->local = open_local_impl(out->rate, false);
+            if (!out->local) {
+                app_logf("audio_out", "Local PCM XRUN reopen failed");
+                return -1;
+            }
+            app_logf("audio_out", "Local PCM XRUN (-EPIPE #%u), reopened hw:%u,%u in %llums",
+                     out->total_xruns, local_card, local_device,
+                     (unsigned long long)(audio_out_monotonic_ms() - t0));
+            continue;
+        }
+        if (written < 0) {
+            app_logf("audio_out", "Local PCM write failed (%d): %s", written, pcm_get_error(out->local));
+            return -1;
+        }
+        if (written == 0) {
+            out->zero_returns++;
+            return 0;
+        }
+        if ((unsigned int)written > count)
+            return -1;
+        out->pos_returns++;
+        frames += (unsigned int)written * CHANNELS;
+        count -= (unsigned int)written;
+    }
+    return 0;
+}
+
+static int write_bluetooth(audio_out *out, const int32_t *frames, unsigned int count,
+                           audio_out_abort_fn abort_cb, void *abort_ctx)
+{
+    int32_t scaled[BT_SCALE_CHUNK * CHANNELS];
+    while (count) {
+        unsigned int chunk = count > BT_SCALE_CHUNK ? BT_SCALE_CHUNK : count;
+        unsigned int vol = app_get_volume();
+        if (vol > APP_VOLUME_MAX)
+            vol = APP_VOLUME_MAX;
+        uint32_t target = bt_gain_q16[vol];
+        if (!out->bt_gain_init) {
+            out->bt_cur_gain_q16 = target;
+            out->bt_gain_init = true;
+        }
+        uint32_t cur = out->bt_cur_gain_q16;
+
+        const int32_t *src = frames;
+        if (cur == 0 && target == 0) {
+            memset(scaled, 0, (size_t)chunk * CHANNELS * sizeof(int32_t));
+            src = scaled;
+        } else if (cur == 65536U && target == 65536U) {
+            src = frames;
+        } else if (cur == target) {
+            size_t samples = (size_t)chunk * CHANNELS;
+            for (size_t i = 0; i < samples; ++i)
+                scaled[i] = (int32_t)(((int64_t)frames[i] * (int64_t)cur) >> 16);
+            src = scaled;
+        } else {
+            int32_t diff = (int32_t)target - (int32_t)cur;
+            uint32_t abs_diff = diff < 0 ? (uint32_t)(-diff) : (uint32_t)diff;
+            uint32_t step = (abs_diff + BT_RAMP_FRAMES - 1U) / BT_RAMP_FRAMES;
+            if (step == 0)
+                step = 1;
+            for (unsigned int f = 0; f < chunk; ++f) {
+                if (cur < target)
+                    cur = (target - cur <= step) ? target : (cur + step);
+                else if (cur > target)
+                    cur = (cur - target <= step) ? target : (cur - step);
+                size_t base = (size_t)f * CHANNELS;
+                scaled[base]     = (int32_t)(((int64_t)frames[base] * (int64_t)cur) >> 16);
+                scaled[base + 1] = (int32_t)(((int64_t)frames[base + 1] * (int64_t)cur) >> 16);
+            }
+            out->bt_cur_gain_q16 = cur;
+            src = scaled;
+        }
+
+        unsigned int xrun_retries = 0;
+        unsigned int zero_streak = 0;
+        uint64_t stall_start_ms = 0;
+        unsigned int left = chunk;
+        while (left) {
+            if (abort_cb && abort_cb(abort_ctx))
+                return -1;
+            out->write_calls++;
+            long written = alsa.pcm_writei(out->remote, src, left);
+            if (written == -EAGAIN) {
+                uint64_t now_ms = audio_out_monotonic_ms();
+                if (stall_start_ms == 0) {
+                    stall_start_ms = now_ms;
+                } else if (now_ms - stall_start_ms >= BT_WRITE_STALL_TIMEOUT_MS) {
+                    app_logf("audio_out", "BT PCM write timeout (%llums, nonblock stall)",
+                             (unsigned long long)(now_ms - stall_start_ms));
+                    return -1;
+                }
+                if (abort_cb && abort_cb(abort_ctx))
+                    return -1;
+                int wait_rc = alsa.pcm_wait ? alsa.pcm_wait(out->remote, BT_WRITE_WAIT_MS)
+                                            : (usleep(10000), 0);
+                if (wait_rc < 0) {
+                    if (wait_rc == -EINTR)
+                        continue;
+                    if ((wait_rc == -EPIPE || wait_rc == -ESTRPIPE) && xrun_retries++ < BT_WRITE_RETRIES) {
+                        if (xrun_retries == 1)
+                            app_logf("audio_out", "BT PCM wait err=%s (%d), retrying", strerror(-wait_rc), wait_rc);
+                        (void)alsa.pcm_prepare(out->remote);
+                        continue;
+                    }
+                    app_logf("audio_out", "BT PCM wait failed: %s", strerror(-wait_rc));
+                    return -1;
+                }
+                continue;
+            }
+            if (written == -EPIPE || written == -ESTRPIPE) {
+                if (xrun_retries++ < BT_WRITE_RETRIES) {
+                    if (xrun_retries == 1)
+                        app_logf("audio_out", "BT PCM write err=%s (%ld), retrying", strerror((int)-written), written);
+                    (void)alsa.pcm_prepare(out->remote);
+                    if (abort_cb && abort_cb(abort_ctx))
+                        return -1;
+                    usleep(BT_WRITE_DELAY_US);
+                    continue;
+                }
+                app_logf("audio_out", "BT PCM write failed: %s", strerror((int)-written));
+                return -1;
+            }
+            if (written < 0) {
+                app_logf("audio_out", "BT PCM write failed: %s", strerror((int)-written));
+                return -1;
+            }
+            if (written == 0) {
+                out->zero_returns++;
+                zero_streak++;
+                uint64_t now_ms = audio_out_monotonic_ms();
+                if (stall_start_ms == 0) {
+                    stall_start_ms = now_ms;
+                } else if (now_ms - stall_start_ms >= BT_WRITE_STALL_TIMEOUT_MS) {
+                    app_logf("audio_out", "BT PCM write stalled (0 frames)");
+                    return -1;
+                }
+                if (zero_streak == 1)
+                    app_logf("audio_out", "BT PCM write returned 0 frames, retrying");
+                if (zero_streak >= 2)
+                    (void)alsa.pcm_prepare(out->remote);
+                if (abort_cb && abort_cb(abort_ctx))
+                    return -1;
+                usleep(BT_WRITE_DELAY_US);
+                continue;
+            }
+            if ((unsigned long)written > left)
+                return -1;
+            stall_start_ms = 0;
+            xrun_retries = 0;
+            zero_streak = 0;
+            out->pos_returns++;
+            src += (unsigned int)written * CHANNELS;
+            left -= (unsigned int)written;
+        }
+
+        frames += chunk * CHANNELS;
+        count -= chunk;
+    }
+    return 0;
+}
+
+static int drain_local(audio_out *out)
+{
+    int result;
+    do {
+        result = ioctl(pcm_get_file_descriptor(out->local), SNDRV_PCM_IOCTL_DRAIN);
+    } while (result < 0 && errno == EINTR);
+    if (result < 0) {
+        perror("[audio_out] PCM drain");
+        return -1;
+    }
+    if (pcm_stop(out->local) < 0)
+        return -1;
+    return 0;
+}
+
+static int drain_bluetooth(audio_out *out)
+{
+    alsa.pcm_start(out->remote);
+    int result = 0;
+    for (int i = 0; i < 25; ++i) {
+        if (app_exiting())
+            return -1;
+        errno = 0;
+        result = alsa.pcm_drain(out->remote);
+        if (result == 0)
+            return 0;
+        if (result != -EAGAIN && result != -EINTR)
+            break;
+        usleep(20000);
+    }
+    return result < 0 ? -1 : 0;
+}
+
+void audio_out_set_bluetooth(const char *address)
+{
+    if (!address)
+        address = "";
+    pthread_mutex_lock(&route_lock);
+    snprintf(route_address, sizeof(route_address), "%s", address);
+    ++route_version;
+    unsigned int ver = route_version;
+    pthread_mutex_unlock(&route_lock);
+    app_logf("audio_out", "Route -> %s (v=%u)", address[0] ? address : "local", ver);
+}
+
+bool audio_out_bluetooth_active(void)
+{
+    pthread_mutex_lock(&route_lock);
+    bool active = route_address[0] != '\0';
+    pthread_mutex_unlock(&route_lock);
+    return active;
+}
+
+unsigned int audio_out_route_version(void)
+{
+    pthread_mutex_lock(&route_lock);
+    unsigned int v = route_version;
+    pthread_mutex_unlock(&route_lock);
+    return v;
+}
+
+void audio_out_set_local(unsigned int card, unsigned int device)
+{
+    local_card = card;
+    local_device = device;
+}
+
+audio_out *audio_out_open_ex(unsigned int rate, audio_out_abort_fn abort_cb, void *abort_ctx)
+{
+    audio_out *out = calloc(1, sizeof(*out));
+    if (!out)
+        return NULL;
+    out->rate = rate;
+
+    char address[sizeof(route_address)];
+    pthread_mutex_lock(&route_lock);
+    memcpy(address, route_address, sizeof(address));
+    out->version = route_version;
+    pthread_mutex_unlock(&route_lock);
+
+    if (address[0]) {
+        out->remote = open_bluetooth(address, rate, out->version, abort_cb, abort_ctx);
+        if (out->remote) {
+            out->bluetooth = true;
+            return out;
+        }
+        if (abort_cb && abort_cb(abort_ctx)) {
+            free(out);
+            return NULL;
+        }
+    }
+    out->local = open_local(rate);
+    if (!out->local) {
+        free(out);
+        return NULL;
+    }
+    return out;
+}
+
+audio_out *audio_out_open(unsigned int rate)
+{
+    return audio_out_open_ex(rate, NULL, NULL);
+}
+
+bool audio_out_is_bluetooth(const audio_out *out)
+{
+    return out && out->bluetooth;
+}
+
+unsigned int audio_out_get_version(const audio_out *out)
+{
+    return out ? out->version : 0;
+}
+
+int audio_out_write_ex(audio_out *out, const int32_t *frames, unsigned int count,
+                       audio_out_abort_fn abort_cb, void *abort_ctx)
+{
+    if (!out)
+        return -1;
+    return out->bluetooth ? write_bluetooth(out, frames, count, abort_cb, abort_ctx)
+                          : write_local(out, frames, count);
+}
+
+int audio_out_write(audio_out *out, const int32_t *frames, unsigned int count)
+{
+    return audio_out_write_ex(out, frames, count, NULL, NULL);
+}
+
+int audio_out_reset(audio_out *out)
+{
+    if (!out)
+        return -1;
+    out->bt_gain_init = false;
+    if (out->bluetooth) {
+        (void)alsa.pcm_drop(out->remote);
+        int r = alsa.pcm_prepare(out->remote);
+        if (r != 0)
+            app_logf("audio_out", "BT PCM prepare after drop failed: %s", strerror(-r));
+        return r == 0 ? 0 : -1;
+    }
+    (void)pcm_stop(out->local);
+    int r = pcm_prepare(out->local);
+    if (r != 0)
+        app_logf("audio_out", "Local PCM prepare after stop failed: %s", pcm_get_error(out->local));
+    return r == 0 ? 0 : -1;
+}
+
+int audio_out_drain(audio_out *out)
+{
+    if (!out)
+        return -1;
+    return out->bluetooth ? drain_bluetooth(out) : drain_local(out);
+}
+
+int audio_out_query_alsa_state(audio_out *out)
+{
+    if (!out || out->bluetooth || !out->local)
+        return -1;
+    struct snd_pcm_status status;
+    memset(&status, 0, sizeof(status));
+    int r = ioctl(pcm_get_file_descriptor(out->local), SNDRV_PCM_IOCTL_STATUS, &status);
+    return r == 0 ? (int)status.state : -errno;
+}
+
+void audio_out_get_and_reset_stats(audio_out *out, audio_out_stats_t *st)
+{
+    if (!st)
+        return;
+    memset(st, 0, sizeof(*st));
+    if (!out) {
+        st->alsa_state = -1;
+        return;
+    }
+    st->write_calls = out->write_calls;
+    st->zero_returns = out->zero_returns;
+    st->pos_returns = out->pos_returns;
+    st->xrun_recoveries = out->xrun_recoveries;
+    out->write_calls = 0;
+    out->zero_returns = 0;
+    out->pos_returns = 0;
+    out->xrun_recoveries = 0;
+    if (!out->bluetooth && out->local) {
+        struct snd_pcm_status status;
+        memset(&status, 0, sizeof(status));
+        if (ioctl(pcm_get_file_descriptor(out->local), SNDRV_PCM_IOCTL_STATUS, &status) == 0) {
+            st->alsa_state = (int)status.state;
+            st->alsa_avail = (long)status.avail;
+            st->alsa_delay = (long)status.delay;
+            st->alsa_appl = (unsigned long)status.appl_ptr;
+            st->alsa_hw = (unsigned long)status.hw_ptr;
+        } else {
+            st->alsa_state = -errno;
+        }
+    } else {
+        st->alsa_state = -1;
+    }
+}
+
+void audio_out_close(audio_out *out)
+{
+    if (!out)
+        return;
+    if (out->bluetooth) {
+        alsa.pcm_drop(out->remote);
+        alsa.pcm_close(out->remote);
+    } else {
+        pcm_close(out->local);
+    }
+    free(out);
+}

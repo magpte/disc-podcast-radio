@@ -11,8 +11,6 @@
 # Project specific compiled binaries
 disc-podcast-radio/disc-podcast-radio
 disc-podcast-radio/disc-podcast-radio.exe
-disc-podcast-radio/module-ui.so
-test_loader
 
 # Go artifacts
 *.test

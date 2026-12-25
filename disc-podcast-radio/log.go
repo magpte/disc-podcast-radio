@@ -66,15 +66,25 @@ func debugLoggingEnabled() bool {
 }
 
 func NewLogger(dataDir string) *Logger {
+	logPath := filepath.Join(dataDir, "service.log")
+	logDir := dataDir
+	// /usr/data is mounted rw,sync on UBIFS and /tmp/sdcard is FAT32/exFAT:
+	// keep service.log in tmpfs on-device while tfLoop batches logs
+	// asynchronously to the TF card.
+	slashed := filepath.ToSlash(dataDir)
+	if strings.HasPrefix(slashed, "/usr/data/") || strings.HasPrefix(slashed, "/tmp/sdcard/") {
+		logDir = "/tmp/disc-podcast-radio"
+		logPath = filepath.Join(logDir, "service.log")
+	}
 	l := &Logger{
 		max:    logMaxEntries,
-		path:   filepath.Join(dataDir, "service.log"),
+		path:   logPath,
 		tfCh:   make(chan string, tfQueueLen),
 		tfStop: make(chan struct{}),
 		tfDone: make(chan struct{}),
 		debug:  debugLoggingEnabled(),
 	}
-	if err := os.MkdirAll(dataDir, 0755); err == nil {
+	if err := os.MkdirAll(logDir, 0755); err == nil {
 		if f, err := os.OpenFile(l.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644); err == nil {
 			l.file = f
 			if st, err := f.Stat(); err == nil {

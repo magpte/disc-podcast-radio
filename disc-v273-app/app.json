@@ -1,0 +1,9 @@
+{
+    "schema_version": 1,
+    "name": "播客收音机",
+    "icon": "icon.png",
+    "executable": "podcast_radio",
+    "audio_mode": "self",
+    "power_manage": "y",
+    "long_press_exit": "y"
+}

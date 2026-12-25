@@ -12,10 +12,12 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -362,6 +364,161 @@ func readTrimmed(path string) string {
 	return strings.TrimSpace(string(b))
 }
 
+// memorySnapshot is the minimum needed to tell an OOM caused by this module
+// apart from one caused by mq_player or mq_ui.
+type memorySnapshot struct {
+	TotalKB     int64
+	AvailableKB int64
+	SelfRSSKB   int64
+	PlayerRSSKB int64
+	Streams     int32
+}
+
+func readMeminfoSummary() (totalKB, availKB int64) {
+	for _, line := range strings.Split(readTrimmed("/proc/meminfo"), "\n") {
+		switch {
+		case strings.HasPrefix(line, "MemTotal:"):
+			fields := strings.Fields(line)
+			if len(fields) >= 2 {
+				totalKB, _ = strconv.ParseInt(fields[1], 10, 64)
+			}
+		case strings.HasPrefix(line, "MemAvailable:"):
+			fields := strings.Fields(line)
+			if len(fields) >= 2 {
+				availKB, _ = strconv.ParseInt(fields[1], 10, 64)
+			}
+		}
+		if totalKB > 0 && availKB > 0 {
+			break
+		}
+	}
+	return totalKB, availKB
+}
+
+func readMeminfoField(name string) int64 {
+	for _, line := range strings.Split(readTrimmed("/proc/meminfo"), "\n") {
+		if strings.HasPrefix(line, name+":") {
+			fields := strings.Fields(line)
+			if len(fields) >= 2 {
+				v, _ := strconv.ParseInt(fields[1], 10, 64)
+				return v
+			}
+		}
+	}
+	return 0
+}
+
+func readRSSKB(pid int) int64 {
+	if pid <= 0 {
+		return 0
+	}
+	if pid == os.Getpid() {
+		if fields := strings.Fields(readTrimmed("/proc/self/statm")); len(fields) >= 2 {
+			pages, _ := strconv.ParseInt(fields[1], 10, 64)
+			if pages > 0 {
+				return pages * int64(os.Getpagesize()) / 1024
+			}
+		}
+	}
+	for _, line := range strings.Split(readTrimmed(fmt.Sprintf("/proc/%d/status", pid)), "\n") {
+		if strings.HasPrefix(line, "VmRSS:") {
+			fields := strings.Fields(line)
+			if len(fields) >= 2 {
+				v, _ := strconv.ParseInt(fields[1], 10, 64)
+				return v
+			}
+		}
+	}
+	return 0
+}
+
+func (a *App) cachedPlayerPIDsFast() []int {
+	a.memPlayerPIDMu.Lock()
+	cached := append([]int(nil), a.memPlayerPIDs...)
+	checkedAt := a.memPlayerPIDsAt
+	a.memPlayerPIDMu.Unlock()
+
+	if len(cached) > 0 && time.Since(checkedAt) < 30*time.Second {
+		alive := make([]int, 0, len(cached))
+		for _, pid := range cached {
+			comm := strings.ToLower(readTrimmed(fmt.Sprintf("/proc/%d/comm", pid)))
+			if strings.Contains(comm, "mq_player") {
+				alive = append(alive, pid)
+			}
+		}
+		if len(alive) > 0 {
+			return alive
+		}
+	}
+
+	pids := a.processIDsMatching("mq_player")
+	a.memPlayerPIDMu.Lock()
+	a.memPlayerPIDs = append([]int(nil), pids...)
+	a.memPlayerPIDsAt = time.Now()
+	a.memPlayerPIDMu.Unlock()
+	return pids
+}
+
+func (a *App) readMemorySnapshot() memorySnapshot {
+	totalKB, availKB := readMeminfoSummary()
+	snap := memorySnapshot{
+		TotalKB:     totalKB,
+		AvailableKB: availKB,
+		SelfRSSKB:   readRSSKB(os.Getpid()),
+	}
+	for _, pid := range a.cachedPlayerPIDsFast() {
+		snap.PlayerRSSKB += readRSSKB(pid)
+	}
+	return snap
+}
+
+func kbToMB(kb int64) int64 {
+	if kb <= 0 {
+		return 0
+	}
+	return (kb + 512) / 1024
+}
+
+func (a *App) memorySummary() string {
+	snap := a.readMemorySnapshot()
+	snap.Streams = atomic.LoadInt32(&a.activeStreams)
+	return memorySummaryOf(snap)
+}
+
+func memorySummaryOf(snap memorySnapshot) string {
+	return fmt.Sprintf("可用=%dMB/%dMB 本进程RSS=%dMB mq_playerRSS=%dMB 音频连接=%d",
+		kbToMB(snap.AvailableKB), kbToMB(snap.TotalKB), kbToMB(snap.SelfRSSKB), kbToMB(snap.PlayerRSSKB),
+		snap.Streams)
+}
+
+// memoryWatchLoop leaves a breadcrumb every minute so the log captured after a
+// freeze/reboot shows how close the device was to running out of memory.
+func (a *App) memoryWatchLoop() {
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-a.ctx.Done():
+			return
+		case <-ticker.C:
+			snap := a.readMemorySnapshot()
+			snap.Streams = atomic.LoadInt32(&a.activeStreams)
+			line := memorySummaryOf(snap)
+			switch {
+			case snap.AvailableKB > 0 && snap.AvailableKB < 12*1024:
+				a.log.Warnf("[Mem] 内存紧张: %s", line)
+			case snap.Streams > 0:
+				a.log.Infof("[Mem] %s", line)
+			default:
+				a.log.Debugf("[Mem] %s", line)
+				// While idle there is no audio to disturb: return the heap that
+				// the last feed refresh borrowed instead of holding it.
+				debug.FreeOSMemory()
+			}
+		}
+	}
+}
+
 func (a *App) processIDsMatching(term string) []int {
 	term = strings.ToLower(strings.TrimSpace(term))
 	var out []int
@@ -389,6 +546,26 @@ func (a *App) playerProcesses() []PlayerProcessInfo {
 		}
 	}
 	return out
+}
+
+// logRendererOutage records a single line when the renderer stops answering
+// during playback. The next field log then shows whether mq_player really died
+// (PID gone) or only its UPnP port closed, plus the free memory at that moment.
+func (a *App) logRendererOutage(r *RendererInfo, err error) {
+	target := "(缓存为空)"
+	if r != nil {
+		target = r.ControlURL
+	}
+	pids := a.processIDsMatching("mq_player")
+	pidStr := "无进程"
+	if len(pids) > 0 {
+		parts := make([]string, 0, len(pids))
+		for _, pid := range pids {
+			parts = append(parts, strconv.Itoa(pid))
+		}
+		pidStr = strings.Join(parts, ",")
+	}
+	a.log.Warnf("播放器失联诊断: mq_player pid=%s 目标=%s %s 原因=%v", pidStr, target, a.memorySummary(), err)
 }
 
 func processInfo(pid int) PlayerProcessInfo {
@@ -798,6 +975,17 @@ func (a *App) saveRendererDiagnostics(d *RendererDiagnostics) {
 }
 
 func (a *App) logStartupDiagnostics() {
+	// A wrong RTC silently breaks every HTTPS feed and cover (field log
+	// 2033-08-02: "certificate has expired" for all four subscriptions, and the
+	// screen fell back to its built-in demo list). Say it out loud once.
+	if now := time.Now(); now.Year() > 2030 || now.Year() < 2024 {
+		a.log.Warnf("系统时间异常: %s，HTTPS 证书校验可能失败（订阅/封面会走兼容模式）", now.Format("2006-01-02 15:04:05"))
+	}
+
+	if (a.log == nil || !a.log.debug) && os.Getenv("DISC_STARTUP_DIAG") != "1" {
+		return
+	}
+
 	ctx, cancel := context.WithTimeout(a.ctx, 14*time.Second)
 	defer cancel()
 	d := a.runRendererDiagnostics(ctx)
@@ -821,18 +1009,22 @@ func (a *App) logStartupDiagnostics() {
 	}
 	a.log.Infof("启动诊断: IP=%s 监听=%s mq_player=%s 控制socket=%s",
 		strings.Join(d.LocalIPs, ","), strings.Join(ports, ","), strings.Join(procs, ","), sock)
+	a.log.Infof("启动内存: %s", a.memorySummary())
 	for _, p := range d.Probes {
-		if p.Source == "local-1286" || p.Source == "local-1286-root" || p.Source == "manual" || p.OK {
-			msg := fmt.Sprintf("renderer 探针 %s -> ", p.URL)
-			if p.OK {
-				msg += "OK " + p.Renderer.FriendlyName
-			} else if p.Error != "" {
-				msg += p.Error
-			} else {
-				msg += fmt.Sprintf("HTTP %d", p.Status)
-			}
+		msg := fmt.Sprintf("renderer 探针 %s -> ", p.URL)
+		if p.OK {
+			msg += "OK " + p.Renderer.FriendlyName
 			a.log.Infof("%s (%dms)", msg, p.ElapsedMS)
+			continue
 		}
+		if p.Error != "" {
+			msg += p.Error
+		} else {
+			msg += fmt.Sprintf("HTTP %d", p.Status)
+		}
+		// Ports owned by rpc.mountd/rpcbind reset the socket instantly; these
+		// misses are expected and only matter when debugging discovery.
+		a.log.Debugf("%s (%dms)", msg, p.ElapsedMS)
 	}
 	if d.Renderer != nil {
 		a.log.Infof("启动诊断已连接播放器: %s (%s)", d.Renderer.FriendlyName, d.Renderer.ControlURL)

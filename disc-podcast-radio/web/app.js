@@ -704,7 +704,7 @@ function updateDockUI(st, pending = false) {
     } else if (st.renderer_found === false) {
       dot.className = 'status-dot error';
       statusText.textContent = '未找到播放器';
-      subEl.textContent = st.renderer_error || '请确认 mq_player 已启动';
+      subEl.textContent = st.renderer_error || '请确认播放器已就绪';
       subEl.classList.add('error-text');
     } else if (st.renderer_state === 'PAUSED_PLAYBACK') {
       dot.className = 'status-dot connected';
@@ -830,13 +830,7 @@ function renderDownloads() {
 function bindDiagnosticButtons() {
   const actions = {
     'diag-refresh-btn': () => { loadDebug(); loadLogs(); },
-    'diag-discover-btn': discoverRenderer,
-    'diag-probe-btn': deepProbeRenderer,
-    'diag-playlists-btn': rebuildPlaylists,
-    'diag-db-btn': exportPlayerDB,
     'diag-copy-btn': copyDebug,
-    'renderer-save-btn': saveRendererLocation,
-    'renderer-clear-btn': clearRendererLocation,
     'logs-refresh-btn': loadLogs,
     'logs-copy-btn': copyLogs,
     'logs-clear-btn': clearLogs,
@@ -855,26 +849,26 @@ async function loadDebug() {
   try {
     const data = await api('/api/debug');
     if (pre) pre.textContent = JSON.stringify(data, null, 2);
-    const input = document.getElementById('renderer-location');
-    if (input && document.activeElement !== input) input.value = data.renderer_override || '';
     if (summary) {
-      const renderer = data.renderer ? `${data.renderer.friendly_name || 'renderer'} (${data.renderer.control_url || ''})` : (data.renderer_error || '未发现');
+      const isNative = data.player_mode === 'native';
+      const modeBadge = isNative ? '原生 SDK 播放' : (data.renderer_found ? '播放器已连接' : '未找到播放器');
+      const modeOk = isNative || data.renderer_found;
+      const modeDetail = isNative
+        ? `native (${data.native_sock || ''})`
+        : (data.renderer ? `${data.renderer.friendly_name || 'renderer'} (${data.renderer.control_url || ''})` : (data.renderer_error || '未发现'));
       const st = data.status || {};
+      const podcastCount = Array.isArray(data.podcasts) ? data.podcasts.length : 0;
       summary.innerHTML = `
-        <span class="diag-badge ${data.renderer_found ? 'ok' : 'bad'}">${data.renderer_found ? '播放器已连接' : '未找到播放器'}</span>
+        <span class="diag-badge ${modeOk ? 'ok' : 'bad'}">${modeBadge}</span>
         <span class="diag-badge ${st.playing ? 'ok' : ''}">${st.playing ? '正在播放' : '空闲'}</span>
-        <span class="diag-badge">播放列表 ${Number(data.playlist_file_count) || 0} 个</span>
-        <span class="diag-badge">占位音频 ${Number(data.placeholder_count) || 0} 个</span>
+        <span class="diag-badge">电台 ${Number(data.stations) || 0} 个</span>
+        <span class="diag-badge">播客 ${podcastCount} 个</span>
         <span class="diag-badge">活动代理 ${Number(data.active_streams) || 0}</span>
-        <div class="diag-line">Renderer: ${escapeHtml(renderer)}</div>
-        <div class="diag-line">播放列表目录: ${escapeHtml(data.playlist_root || '')}</div>
-        <div class="diag-line">占位音频目录: ${escapeHtml(data.placeholder_root || '')}</div>
+        <div class="diag-line">运行模式: ${escapeHtml(modeDetail)}</div>
+        <div class="diag-line">数据目录: ${escapeHtml(data.data_dir || '')}</div>
         <div class="diag-line">日志文件: ${escapeHtml(data.log_file || '')}</div>
-        ${data.renderer_override ? `<div class="diag-line">手动地址: ${escapeHtml(data.renderer_override)}</div>` : ''}
-        ${data.last_probe ? `<div class="diag-line">最近探测: ${escapeHtml(data.last_probe)}</div>` : ''}
         ${data.last_stream_error ? `<div class="diag-line">最近流错误: ${escapeHtml(data.last_stream_error)}</div>` : ''}
-        ${data.playlist_error ? `<div class="diag-line">播放列表错误: ${escapeHtml(data.playlist_error)}</div>` : ''}
-        <div class="diag-line">${st.error ? '最近错误: ' + escapeHtml(st.error) : ''}</div>`;
+        ${st.error ? `<div class="diag-line">最近错误: ${escapeHtml(st.error)}</div>` : ''}`;
     }
   } catch (err) {
     if (pre) pre.textContent = '读取失败: ' + err.message;
@@ -893,7 +887,7 @@ async function loadLogs() {
     state.lastLogs = entries;
     if (meta) meta.textContent = `${entries.length} 条 · ${data && data.file ? data.file : ''}`;
     if (entries.length === 0) {
-      container.innerHTML = '<div class="empty-state"><p>暂无日志</p><span>播放或发现播放器时会产生日志</span></div>';
+      container.innerHTML = '<div class="empty-state"><p>暂无日志</p><span>播放或刷新订阅时会产生日志</span></div>';
       return;
     }
     container.innerHTML = entries.map(entry => `
@@ -904,118 +898,6 @@ async function loadLogs() {
       </div>`).join('');
   } catch (err) {
     container.innerHTML = `<div class="empty-state"><p>日志读取失败</p><span>${escapeHtml(err.message)}</span></div>`;
-  }
-}
-
-async function discoverRenderer() {
-  const button = document.getElementById('diag-discover-btn');
-  if (button) button.disabled = true;
-  try {
-    const data = await postJSON('/api/renderer/discover', {});
-    if (!data || !data.success) throw new Error((data && data.error) || '未发现播放器');
-    showToast(`已发现播放器: ${data.renderer && data.renderer.friendly_name ? data.renderer.friendly_name : 'mq_player'}`, 'success');
-  } catch (err) {
-    showToast('发现播放器失败: ' + err.message, 'error', 8000);
-  } finally {
-    if (button) button.disabled = false;
-    loadDebug();
-    loadLogs();
-  }
-}
-
-async function deepProbeRenderer() {
-  const button = document.getElementById('diag-probe-btn');
-  const pre = document.getElementById('debug-json');
-  if (button) button.disabled = true;
-  try {
-    const data = await api('/api/diagnostics/renderer');
-    const diag = (data && data.diagnostics) || data;
-    if (pre) pre.textContent = JSON.stringify(diag, null, 2);
-    const found = data && data.renderer_found;
-    showToast(found ? '深度检测完成：已找到播放器' : '深度检测完成：未找到播放器，请复制 JSON 反馈', found ? 'success' : 'error', 8000);
-  } catch (err) {
-    showToast('深度检测失败: ' + err.message, 'error', 8000);
-  } finally {
-    if (button) button.disabled = false;
-    loadDebug();
-    loadLogs();
-  }
-}
-
-async function exportPlayerDB() {
-  const button = document.getElementById('diag-db-btn');
-  const pre = document.getElementById('debug-json');
-  if (button) button.disabled = true;
-  try {
-    const data = await api('/api/diagnostics/player-db');
-    const db = data && data.database ? data.database : data;
-    if (pre) pre.textContent = JSON.stringify(data, null, 2);
-    if (db && db.copied_to) {
-      showToast('播放器数据库已复制到 TF 卡: ' + db.copied_to, 'success', 10000);
-    } else {
-      showToast('导出播放器数据库失败: ' + ((db && db.error) || '文件不存在'), 'error', 10000);
-    }
-  } catch (err) {
-    showToast('导出播放器数据库失败: ' + err.message, 'error', 10000);
-  } finally {
-    if (button) button.disabled = false;
-    loadDebug();
-    loadLogs();
-  }
-}
-
-async function saveRendererLocation() {
-  const input = document.getElementById('renderer-location');
-  const button = document.getElementById('renderer-save-btn');
-  const location = input ? input.value.trim() : '';
-  if (!location) {
-    showToast('请先填写播放器地址', 'error');
-    return;
-  }
-  if (button) button.disabled = true;
-  try {
-    const data = await postJSON('/api/renderer', { location });
-    if (!data || !data.success) throw new Error((data && data.error) || '连接失败');
-    if (input) input.value = data.renderer_override || location;
-    showToast('播放器地址已保存并连接成功', 'success');
-  } catch (err) {
-    showToast('保存播放器地址失败: ' + err.message, 'error', 10000);
-  } finally {
-    if (button) button.disabled = false;
-    loadDebug();
-    loadLogs();
-  }
-}
-
-async function clearRendererLocation() {
-  const button = document.getElementById('renderer-clear-btn');
-  if (button) button.disabled = true;
-  try {
-    await api('/api/renderer', { method: 'DELETE' });
-    const input = document.getElementById('renderer-location');
-    if (input) input.value = '';
-    showToast('已恢复自动发现播放器', 'success');
-  } catch (err) {
-    showToast('恢复自动发现失败: ' + err.message, 'error');
-  } finally {
-    if (button) button.disabled = false;
-    loadDebug();
-    loadLogs();
-  }
-}
-
-async function rebuildPlaylists() {
-  const button = document.getElementById('diag-playlists-btn');
-  if (button) button.disabled = true;
-  try {
-    const data = await postJSON('/api/playlists/build', {});
-    if (!data || !data.success) throw new Error((data && data.error) || '重建失败');
-    showToast(`播放列表已重建，共 ${data.count} 个文件`, 'success');
-  } catch (err) {
-    showToast('重建播放列表失败: ' + err.message, 'error', 8000);
-  } finally {
-    if (button) button.disabled = false;
-    loadDebug();
   }
 }
 

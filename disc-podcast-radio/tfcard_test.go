@@ -88,6 +88,26 @@ func TestTFCommentHeaderPreservesUserComments(t *testing.T) {
 	}
 }
 
+func TestExportEpisodesKeepsSnapshotWhenEmpty(t *testing.T) {
+	dir := t.TempDir()
+	snapshot := filepath.Join(dir, "episodes.txt")
+	if err := os.WriteFile(snapshot, []byte("[旧播客]\n旧单集 | https://example.com/old.mp3\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	a := &App{dataDir: dir}
+	a.podcasts = []PodcastFeed{{Title: "测试播客", Episodes: []PodcastItem{}}}
+	a.exportEpisodesText()
+
+	got, err := os.ReadFile(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(got), "旧单集") {
+		t.Fatalf("empty export must not clobber the previous snapshot: %q", got)
+	}
+}
+
 func TestExportUIMenusPersistsSnapshots(t *testing.T) {
 	dir := t.TempDir()
 	a := &App{dataDir: dir}

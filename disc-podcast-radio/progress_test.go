@@ -71,6 +71,13 @@ func TestPlaybackSessionWallClock(t *testing.T) {
 
 	now := time.Now()
 	s.markPlaying(now)
+	// mq_player reports PLAYING while it is still buffering. The wall clock must
+	// stay frozen until audio really starts, otherwise the progress bar counts
+	// up during the pre-roll and then snaps back to 00:00.
+	if got := s.estimate(now.Add(10*time.Second), true); got != 120 {
+		t.Fatalf("while buffering, position = %d, want 120", got)
+	}
+	s.markAudioStarted(now)
 	if got := s.estimate(now.Add(10*time.Second), true); got != 130 {
 		t.Fatalf("after 10s of playback, position = %d, want 130", got)
 	}

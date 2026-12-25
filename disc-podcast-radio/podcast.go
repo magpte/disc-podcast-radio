@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -173,9 +174,11 @@ type atomEntry struct {
 
 // --- Feed parsing ---
 
+const maxPodcastEpisodes = 200
+
 func parseFeedStream(r io.Reader, feedURL string, maxItems int) (*PodcastFeed, error) {
 	if maxItems <= 0 {
-		maxItems = 60
+		maxItems = maxPodcastEpisodes
 	}
 	br := bufio.NewReaderSize(r, 64<<10)
 	peek, _ := br.Peek(512)
@@ -340,6 +343,9 @@ func parseFeedDocument(body []byte) (*PodcastFeed, error) {
 	}
 	lower := strings.ToLower(string(trimmed[:minInt(len(trimmed), 512)]))
 	if strings.HasPrefix(lower, "<!doctype html") || strings.HasPrefix(lower, "<html") {
+		if feed, err := parseXiaoyuzhouHTML(trimmed); err == nil && feed != nil {
+			return feed, nil
+		}
 		return nil, errors.New("订阅地址返回网页而不是 RSS/Atom，请填写播客 XML 订阅链接")
 	}
 
@@ -437,7 +443,7 @@ func convertRSS(rss *rssFeed) (*PodcastFeed, error) {
 			Description: cleanHTML(desc),
 			FileSize:    item.Enclosure.Length,
 		})
-		if len(feed.Episodes) >= 100 {
+		if len(feed.Episodes) >= maxPodcastEpisodes {
 			break
 		}
 	}
@@ -506,7 +512,7 @@ func convertAtom(atom *atomFeed) (*PodcastFeed, error) {
 				feed.Cover = item.Image[0].URL
 			}
 		}
-		if len(feed.Episodes) >= 100 {
+		if len(feed.Episodes) >= maxPodcastEpisodes {
 			break
 		}
 	}
@@ -570,20 +576,240 @@ func looksAudioURL(raw, contentType string) bool {
 
 // --- Fetching / cache ---
 
+// feedFetchCooldown absorbs the startup burst: the screen refresh request, the
+// blank-feed fill and the "Wi-Fi is up" first sync all ask for the same
+// subscriptions within ~20 seconds. Without it every startup downloaded each
+// feed two or three times.
+const feedFetchCooldown = 15 * time.Second
+
+var xiaoyuzhouWebBase = "https://www.xiaoyuzhoufm.com"
+var itunesSearchBase = "https://itunes.apple.com"
+
+var xyzfmSlugToPodcastID = map[string]string{
+	"ww7cqnybekty": "5e280fb8418a84a0461fd076", // 不合时宜
+	"cv4bkgpuglwp": "5e4ee557418a84a0466737b7", // 忽左忽右
+}
+
+func isXiaoyuzhouPodcastPageURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	return strings.Contains(host, "xiaoyuzhoufm.com") && strings.Contains(strings.ToLower(u.Path), "/podcast/")
+}
+
+func xiaoyuzhouPageURLForFeed(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return ""
+	}
+	host := strings.ToLower(u.Hostname())
+	slug := strings.Trim(strings.TrimSpace(u.Path), "/")
+	if host == "feed.xyzfm.space" && slug != "" {
+		if pid, ok := xyzfmSlugToPodcastID[slug]; ok && pid != "" {
+			return strings.TrimRight(xiaoyuzhouWebBase, "/") + "/podcast/" + pid
+		}
+	}
+	return ""
+}
+
+type xiaoyuzhouNextData struct {
+	Props struct {
+		PageProps struct {
+			Podcast struct {
+				Title       string `json:"title"`
+				Description string `json:"description"`
+				Brief       string `json:"brief"`
+				Image       struct {
+					PicURL string `json:"picUrl"`
+				} `json:"image"`
+				Podcasters []struct {
+					Nickname string `json:"nickname"`
+				} `json:"podcasters"`
+				Episodes []struct {
+					Eid         string `json:"eid"`
+					Title       string `json:"title"`
+					PubDate     string `json:"pubDate"`
+					Duration    int    `json:"duration"`
+					Description string `json:"description"`
+					Shownotes   string `json:"shownotes"`
+					MediaKey    string `json:"mediaKey"`
+					Enclosure   struct {
+						URL string `json:"url"`
+					} `json:"enclosure"`
+					Media struct {
+						Source struct {
+							URL string `json:"url"`
+						} `json:"source"`
+					} `json:"media"`
+				} `json:"episodes"`
+			} `json:"podcast"`
+		} `json:"pageProps"`
+	} `json:"props"`
+}
+
+var nextDataScriptRE = regexp.MustCompile(`(?is)<script[^>]+id=["']__NEXT_DATA__["'][^>]*>(.*?)</script>`)
+
+func parseXiaoyuzhouHTML(body []byte) (*PodcastFeed, error) {
+	m := nextDataScriptRE.FindSubmatch(body)
+	if len(m) < 2 {
+		return nil, errors.New("网页中未找到小宇宙 __NEXT_DATA__ 数据")
+	}
+	var data xiaoyuzhouNextData
+	if err := json.Unmarshal(m[1], &data); err != nil {
+		return nil, fmt.Errorf("解析小宇宙页面数据失败: %w", err)
+	}
+	pod := data.Props.PageProps.Podcast
+	if strings.TrimSpace(pod.Title) == "" && len(pod.Episodes) == 0 {
+		return nil, errors.New("小宇宙页面中未包含播客单集")
+	}
+	var authors []string
+	for _, p := range pod.Podcasters {
+		if name := strings.TrimSpace(p.Nickname); name != "" {
+			authors = append(authors, name)
+		}
+	}
+	desc := strings.TrimSpace(pod.Brief)
+	if desc == "" {
+		desc = cleanHTML(pod.Description)
+	}
+	feed := &PodcastFeed{
+		Title:       strings.TrimSpace(pod.Title),
+		Description: desc,
+		Cover:       strings.TrimSpace(pod.Image.PicURL),
+		Author:      strings.Join(authors, " / "),
+		Episodes:    make([]PodcastItem, 0, len(pod.Episodes)),
+		LastUpdated: time.Now().Format("2006-01-02 15:04"),
+	}
+	if feed.Title == "" {
+		feed.Title = "未命名播客"
+	}
+	for _, ep := range pod.Episodes {
+		audio := strings.TrimSpace(ep.Enclosure.URL)
+		if audio == "" {
+			audio = strings.TrimSpace(ep.Media.Source.URL)
+		}
+		if audio == "" && strings.TrimSpace(ep.MediaKey) != "" {
+			audio = "https://media.xyzcdn.net/" + strings.TrimLeft(strings.TrimSpace(ep.MediaKey), "/")
+		}
+		if audio == "" {
+			continue
+		}
+		epID := strings.TrimSpace(ep.Eid)
+		if epID == "" {
+			epID = audio
+		}
+		epDesc := ep.Description
+		if strings.TrimSpace(epDesc) == "" {
+			epDesc = ep.Shownotes
+		}
+		durStr := ""
+		if ep.Duration > 0 {
+			durStr = formatDuration(strconv.Itoa(ep.Duration))
+		}
+		feed.Episodes = append(feed.Episodes, PodcastItem{
+			ID:          "ep_" + stableHash(epID, 16),
+			Title:       strings.TrimSpace(ep.Title),
+			AudioURL:    audio,
+			PubDate:     formatDate(ep.PubDate),
+			Duration:    durStr,
+			Description: cleanHTML(epDesc),
+		})
+		if len(feed.Episodes) >= 60 {
+			break
+		}
+	}
+	if len(feed.Episodes) == 0 {
+		return nil, errors.New("小宇宙页面中没有找到可用音频单集")
+	}
+	return feed, nil
+}
+
+func (a *App) fetchXiaoyuzhouFeed(ctx context.Context, pageURL string) (*PodcastFeed, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, pageURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+	resp, err := a.doWithFallback(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("小宇宙页面返回 HTTP %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
+		return nil, err
+	}
+	return parseXiaoyuzhouHTML(body)
+}
+
+func (a *App) searchAlternateFeedURL(ctx context.Context, feedURL string) string {
+	var title string
+	a.mu.RLock()
+	for _, f := range a.podcasts {
+		if f.URL == feedURL {
+			title = strings.TrimSpace(f.Title)
+			break
+		}
+	}
+	a.mu.RUnlock()
+	if title == "" {
+		return ""
+	}
+	q := strings.TrimRight(itunesSearchBase, "/") + "/search?media=podcast&entity=podcast&limit=5&term=" + url.QueryEscape(title)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, q, nil)
+	if err != nil {
+		return ""
+	}
+	req.Header.Set("User-Agent", userAgent)
+	resp, err := a.doWithFallback(req)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return ""
+	}
+	var res struct {
+		Results []struct {
+			CollectionName string `json:"collectionName"`
+			FeedURL        string `json:"feedUrl"`
+		} `json:"results"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 256<<10)).Decode(&res); err != nil {
+		return ""
+	}
+	for _, r := range res.Results {
+		alt := strings.TrimSpace(r.FeedURL)
+		if alt == "" || alt == feedURL || strings.Contains(strings.ToLower(alt), "feed.xyzfm.space/") {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(r.CollectionName), title) {
+			return alt
+		}
+	}
+	return ""
+}
+
 func (a *App) FetchPodcastEpisodes(ctx context.Context, feedURL string, force bool) (*PodcastFeed, error) {
 	feedURL = strings.TrimSpace(feedURL)
 	if err := validateHTTPURL(feedURL); err != nil {
 		return nil, err
 	}
-	if !force {
-		a.feedMu.Lock()
-		if c, ok := a.feedCache[feedURL]; ok && time.Since(c.at) < 1*time.Hour {
-			cp := cloneFeed(c.feed)
-			a.feedMu.Unlock()
-			return cp, nil
-		}
-		a.feedMu.Unlock()
 
+	maxAge := time.Hour
+	if force {
+		maxAge = feedFetchCooldown
+	}
+	if cp, ok := a.cachedFeedCopy(feedURL, maxAge); ok {
+		return cp, nil
+	}
+	if !force {
 		a.mu.RLock()
 		for i := range a.podcasts {
 			if a.podcasts[i].URL == feedURL && len(a.podcasts[i].Episodes) > 0 {
@@ -598,38 +824,201 @@ func (a *App) FetchPodcastEpisodes(ctx context.Context, feedURL string, force bo
 		a.mu.RUnlock()
 	}
 
-	a.log.Infof("开始解析播客订阅: %s", feedURL)
-	start := time.Now()
+	// Single-flight: whoever gets here first downloads once, and every caller
+	// asking for the same URL meanwhile waits for that result instead of
+	// opening a second connection to the same CDN.
+	a.feedFetchMu.Lock()
+	if call, ok := a.feedFetches[feedURL]; ok {
+		a.feedFetchMu.Unlock()
+		select {
+		case <-call.done:
+			if call.feed != nil {
+				return cloneFeed(call.feed), nil
+			}
+			return nil, call.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	call := &feedFetchCall{done: make(chan struct{})}
+	a.feedFetches[feedURL] = call
+	a.feedFetchMu.Unlock()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, feedURL, nil)
+	feed, err := a.fetchFeedFresh(ctx, feedURL)
+
+	a.feedFetchMu.Lock()
+	delete(a.feedFetches, feedURL)
+	a.feedFetchMu.Unlock()
+	call.feed, call.err = feed, err
+	close(call.done)
+
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", userAgent)
-	req.Header.Set("Accept", "application/rss+xml, application/xml, text/xml, application/atom+xml, */*")
+	return cloneFeed(feed), nil
+}
 
-	resp, err := a.client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("下载订阅源失败: %w", err)
+func (a *App) cachedFeedCopy(feedURL string, maxAge time.Duration) (*PodcastFeed, bool) {
+	a.feedMu.Lock()
+	defer a.feedMu.Unlock()
+	c, ok := a.feedCache[feedURL]
+	if !ok || c.feed == nil || time.Since(c.at) > maxAge {
+		return nil, false
 	}
-	defer resp.Body.Close()
+	return cloneFeed(c.feed), true
+}
 
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("订阅源返回 HTTP %d", resp.StatusCode)
+func (a *App) isXyzfmBlocked(feedURL string) bool {
+	a.feedMu.Lock()
+	defer a.feedMu.Unlock()
+	return a.xyzfmFallback != nil && a.xyzfmFallback[feedURL]
+}
+
+func (a *App) markXyzfmBlocked(feedURL string) {
+	a.feedMu.Lock()
+	if a.xyzfmFallback == nil {
+		a.xyzfmFallback = make(map[string]bool)
 	}
+	a.xyzfmFallback[feedURL] = true
+	a.feedMu.Unlock()
+}
 
-	feed, err := parseFeedStream(resp.Body, feedURL, 60)
-	if err != nil || feed == nil || len(feed.Episodes) == 0 {
-		a.log.Warnf("流式解析未获取到单集，尝试全量解析: %v", err)
-		body, _, err2 := a.fetchBytes(ctx, feedURL, 16<<20)
-		if err2 != nil {
-			return nil, fmt.Errorf("全量下载失败: %w", err2)
-		}
-		feed, err = parseFeedDocument(body)
+func (a *App) fetchFeedFresh(ctx context.Context, feedURL string) (*PodcastFeed, error) {
+	a.log.Infof("开始解析播客订阅: %s", feedURL)
+	start := time.Now()
+
+	a.feedMu.Lock()
+	prev, hasPrev := a.feedCache[feedURL]
+	var prevFeed *PodcastFeed
+	if hasPrev && prev.feed != nil {
+		prevFeed = cloneFeed(prev.feed)
+	}
+	a.feedMu.Unlock()
+
+	var feed *PodcastFeed
+	var etag, lastMod string
+	if isXiaoyuzhouPodcastPageURL(feedURL) {
+		var err error
+		feed, err = a.fetchXiaoyuzhouFeed(ctx, feedURL)
 		if err != nil {
 			return nil, err
 		}
+	} else if xyzURL := xiaoyuzhouPageURLForFeed(feedURL); xyzURL != "" && a.isXyzfmBlocked(feedURL) {
+		var err error
+		feed, err = a.fetchXiaoyuzhouFeed(ctx, xyzURL)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, feedURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("User-Agent", userAgent)
+		req.Header.Set("Accept", "application/rss+xml, application/xml, text/xml, application/atom+xml, */*")
+		// Conditional GET: an unchanged feed answers 304 and the periodic refresh
+		// costs a few hundred bytes instead of the whole XML over Wi-Fi.
+		// Bypass HTTP 304 once if the cached feed hit the old 60-episode cap so
+		// upgrading to maxPodcastEpisodes (200) fetches older episodes immediately.
+		allow304 := hasPrev && (prevFeed == nil || len(prevFeed.Episodes) != 60)
+		if allow304 {
+			if prev.etag != "" {
+				req.Header.Set("If-None-Match", prev.etag)
+			}
+			if prev.lastMod != "" {
+				req.Header.Set("If-Modified-Since", prev.lastMod)
+			}
+		}
+
+		var parseErr error
+		resp, err := a.doWithFallback(req)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			parseErr = fmt.Errorf("下载订阅源失败: %w", err)
+		} else if resp.StatusCode == http.StatusNotModified {
+			resp.Body.Close()
+			if prevFeed == nil {
+				return nil, errors.New("订阅源返回 304 但没有本地缓存")
+			}
+			nowUnix := time.Now().Unix()
+			prevFeed.ETag = prev.etag
+			prevFeed.LastModified = prev.lastMod
+			prevFeed.RefreshedAt = nowUnix
+			a.feedMu.Lock()
+			a.feedCache[feedURL] = cachedFeed{feed: cloneFeed(prevFeed), at: time.Now(), etag: prev.etag, lastMod: prev.lastMod}
+			a.feedMu.Unlock()
+			a.mu.Lock()
+			for i := range a.podcasts {
+				if a.podcasts[i].URL == feedURL {
+					a.podcasts[i].RefreshedAt = nowUnix
+					break
+				}
+			}
+			a.mu.Unlock()
+			a.log.Infof("播客订阅未变化 (HTTP 304)，沿用本地缓存: %s 耗时 %s", feedURL, time.Since(start).Round(time.Millisecond))
+			return prevFeed, nil
+		} else if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			resp.Body.Close()
+			parseErr = fmt.Errorf("订阅源返回 HTTP %d", resp.StatusCode)
+		} else {
+			etag = resp.Header.Get("ETag")
+			lastMod = resp.Header.Get("Last-Modified")
+			feed, parseErr = parseFeedStream(resp.Body, feedURL, maxPodcastEpisodes)
+			resp.Body.Close()
+			if parseErr != nil || feed == nil || len(feed.Episodes) == 0 {
+				if parseErr != nil && strings.Contains(parseErr.Error(), "返回网页") {
+					// Skip re-downloading the same HTML page a second time; proceed directly to fallbacks.
+				} else {
+					a.log.Warnf("流式解析未获取到单集，尝试全量解析: %v", parseErr)
+					body, _, err2 := a.fetchBytes(ctx, feedURL, 16<<20)
+					if err2 != nil {
+						parseErr = fmt.Errorf("全量下载失败: %w", err2)
+					} else {
+						feed, parseErr = parseFeedDocument(body)
+					}
+				}
+			}
+		}
+
+		if parseErr != nil {
+			if xyzURL := xiaoyuzhouPageURLForFeed(feedURL); xyzURL != "" {
+				a.log.Infof("RSS 源受限，回退小宇宙网页解析: %s -> %s", feedURL, xyzURL)
+				if xyzFeed, xerr := a.fetchXiaoyuzhouFeed(ctx, xyzURL); xerr == nil && xyzFeed != nil {
+					feed = xyzFeed
+					parseErr = nil
+					a.markXyzfmBlocked(feedURL)
+				} else if xerr != nil {
+					a.log.Warnf("小宇宙网页解析回退失败 (%s): %v", xyzURL, xerr)
+				}
+			}
+		}
+		if parseErr != nil {
+			if altURL := a.searchAlternateFeedURL(ctx, feedURL); altURL != "" {
+				a.log.Infof("尝试备用 RSS 订阅地址: %s -> %s", feedURL, altURL)
+				if body, _, err2 := a.fetchBytes(ctx, altURL, 16<<20); err2 == nil {
+					if altFeed, perr := parseFeedDocument(body); perr == nil && altFeed != nil {
+						feed = altFeed
+						parseErr = nil
+					}
+				}
+			}
+		}
+		if parseErr != nil {
+			return nil, parseErr
+		}
 	}
+
+	// Preserve existing subscribed display title if the user/TF list customized it.
+	a.mu.RLock()
+	for _, f := range a.podcasts {
+		if f.URL == feedURL && strings.TrimSpace(f.Title) != "" {
+			feed.Title = strings.TrimSpace(f.Title)
+			break
+		}
+	}
+	a.mu.RUnlock()
 
 	feed.URL = feedURL
 	feed.ID = "pod_" + stableHash(feedURL, 12)
@@ -650,10 +1039,13 @@ func (a *App) FetchPodcastEpisodes(ctx context.Context, feedURL string, force bo
 		}
 		feed.Episodes[i].Downloaded = a.episodeDownloaded(feed.Title, feed.Episodes[i].Title, feed.Episodes[i].AudioURL)
 	}
+	feed.ETag = etag
+	feed.LastModified = lastMod
+	feed.RefreshedAt = time.Now().Unix()
 	a.log.Infof("播客解析成功: 《%s》 %d 集，耗时 %s，封面=%q", feed.Title, len(feed.Episodes), time.Since(start).Round(time.Millisecond), feed.Cover)
 
 	a.feedMu.Lock()
-	a.feedCache[feedURL] = cachedFeed{feed: cloneFeed(feed), at: time.Now()}
+	a.feedCache[feedURL] = cachedFeed{feed: cloneFeed(feed), at: time.Now(), etag: etag, lastMod: lastMod}
 	a.feedMu.Unlock()
 
 	// If this feed is subscribed, persist the new episode list and rebuild
@@ -669,17 +1061,20 @@ func (a *App) FetchPodcastEpisodes(ctx context.Context, feedURL string, force bo
 			changed := !feedEpisodesEqual(a.podcasts[i].Episodes, feed.Episodes) ||
 				a.podcasts[i].Title != feed.Title ||
 				a.podcasts[i].Cover != feed.Cover
+			validatorChanged := a.podcasts[i].ETag != feed.ETag ||
+				a.podcasts[i].LastModified != feed.LastModified ||
+				a.podcasts[i].RefreshedAt == 0
 
 			a.podcasts[i] = *feed
 			if changed {
 				updated = true
 			}
+			if changed || validatorChanged {
+				if err := a.persistPodcastsLocked(); err != nil {
+					a.log.Warnf("保存播客缓存失败: %v", err)
+				}
+			}
 			break
-		}
-	}
-	if updated {
-		if err := a.persistPodcastsLocked(); err != nil {
-			a.log.Warnf("保存播客缓存失败: %v", err)
 		}
 	}
 	a.mu.Unlock()
@@ -703,18 +1098,211 @@ func feedEpisodesEqual(a, b []PodcastItem) bool {
 	return true
 }
 
-func (a *App) episodeDownloaded(podcastTitle, episodeTitle, audioURL string) bool {
-	base := filepath.Join(a.downloadDir(), sanitizeFilename(podcastTitle))
-	stem := sanitizeFilename(episodeTitle)
-	for _, ext := range []string{downloadExt(audioURL), "mp3", "m4a", "aac", "flac", "ogg"} {
-		if ext == "" {
-			continue
+var supportedDownloadExts = []string{"mp3", "m4a", "aac", "flac", "ogg", "opus", "wav"}
+
+type DownloadedEpisode struct {
+	FeedTitle string `json:"feed_title"`
+	Title     string `json:"title"`
+	AudioURL  string `json:"audio_url"`
+	Duration  string `json:"duration,omitempty"`
+	LocalPath string `json:"local_path"`
+	FileSize  int64  `json:"file_size"`
+	ModTime   int64  `json:"mod_time,omitempty"`
+}
+
+type downloadRequest struct {
+	podcastTitle string
+	epTitle      string
+	audioURL     string
+	epID         string
+}
+
+func (a *App) allowedDownloadDirs() []string {
+	seen := make(map[string]bool)
+	var dirs []string
+	add := func(d string) {
+		d = strings.TrimSpace(d)
+		if d == "" {
+			return
 		}
-		if st, err := os.Stat(filepath.Join(base, stem+"."+ext)); err == nil && st.Size() > 0 {
+		d = filepath.Clean(d)
+		if d == "." || seen[d] {
+			return
+		}
+		seen[d] = true
+		dirs = append(dirs, d)
+	}
+	if a.dataDir != "" || tfCardMounted() {
+		add(a.downloadDir())
+	}
+	if tfCardMounted() {
+		if st, err := os.Stat("/tmp/sdcard"); err == nil && st.IsDir() {
+			add("/tmp/sdcard/流媒体下载/播客")
+		}
+	}
+	if a.dataDir != "" {
+		add(filepath.Join(a.dataDir, "downloads", "播客"))
+	}
+	return dirs
+}
+
+func (a *App) isAllowedDownloadPath(p string) bool {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return false
+	}
+	cleanP := filepath.Clean(p)
+	if !filepath.IsAbs(cleanP) {
+		return false
+	}
+	for _, root := range a.allowedDownloadDirs() {
+		rel, err := filepath.Rel(root, cleanP)
+		if err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			return true
 		}
 	}
 	return false
+}
+
+func (a *App) refreshDownloadIndex() {
+	byKey := make(map[string]string)
+	files := make(map[string]DownloadedEpisode)
+	for _, root := range a.allowedDownloadDirs() {
+		if _, err := os.Stat(root); err != nil {
+			continue
+		}
+		_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+			if err != nil || d == nil {
+				return nil
+			}
+			if d.IsDir() {
+				rel, relErr := filepath.Rel(root, p)
+				if relErr == nil && strings.Count(rel, string(filepath.Separator)) >= 2 {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			name := d.Name()
+			if strings.HasSuffix(strings.ToLower(name), ".part") || !isAudioFilename(name) {
+				return nil
+			}
+			info, statErr := d.Info()
+			if statErr != nil || info.Size() <= 0 {
+				return nil
+			}
+			clean := filepath.Clean(p)
+			if _, exists := files[clean]; exists {
+				return nil
+			}
+			rawStem := strings.TrimSuffix(name, filepath.Ext(name))
+			sanitizedStem := sanitizeFilename(rawStem)
+
+			rel, relErr := filepath.Rel(root, clean)
+			parts := strings.Split(rel, string(filepath.Separator))
+			feedDir := ""
+			feedTitle := "离线单集"
+			if relErr == nil && len(parts) >= 2 {
+				feedDir = parts[0]
+				feedTitle = parts[0]
+			}
+			files[clean] = DownloadedEpisode{
+				FeedTitle: feedTitle,
+				Title:     rawStem,
+				AudioURL:  clean,
+				LocalPath: clean,
+				FileSize:  info.Size(),
+				ModTime:   info.ModTime().Unix(),
+			}
+			if feedDir != "" {
+				if _, ok := byKey[feedDir+"\x00"+rawStem]; !ok {
+					byKey[feedDir+"\x00"+rawStem] = clean
+				}
+				if sanitizedStem != rawStem {
+					if _, ok := byKey[feedDir+"\x00"+sanitizedStem]; !ok {
+						byKey[feedDir+"\x00"+sanitizedStem] = clean
+					}
+				}
+			}
+			if _, ok := byKey["\x00"+rawStem]; !ok {
+				byKey["\x00"+rawStem] = clean
+			}
+			if sanitizedStem != rawStem {
+				if _, ok := byKey["\x00"+sanitizedStem]; !ok {
+					byKey["\x00"+sanitizedStem] = clean
+				}
+			}
+			return nil
+		})
+	}
+
+	a.dlIndexMu.Lock()
+	a.dlIndexByKey = byKey
+	a.dlIndexFiles = files
+	a.dlIndexReady = true
+	a.dlIndexMu.Unlock()
+}
+
+func (a *App) ensureDownloadIndex() {
+	a.dlIndexMu.RLock()
+	ready := a.dlIndexReady
+	a.dlIndexMu.RUnlock()
+	if !ready {
+		a.refreshDownloadIndex()
+	}
+}
+
+func (a *App) lookupDownloadIndex(feedDirName, stem string) (string, int64, bool) {
+	if stem == "" {
+		return "", 0, false
+	}
+	a.ensureDownloadIndex()
+	a.dlIndexMu.RLock()
+	defer a.dlIndexMu.RUnlock()
+	var p string
+	var ok bool
+	if feedDirName != "" {
+		p, ok = a.dlIndexByKey[feedDirName+"\x00"+stem]
+	}
+	if !ok {
+		p, ok = a.dlIndexByKey["\x00"+stem]
+	}
+	if !ok || p == "" {
+		return "", 0, false
+	}
+	if item, exists := a.dlIndexFiles[p]; exists {
+		return p, item.FileSize, true
+	}
+	return p, 0, true
+}
+
+func (a *App) findDownloadedEpisodePath(podcastTitle, episodeTitle, audioURL string) string {
+	trimmedURL := strings.TrimSpace(audioURL)
+	if a.isAllowedDownloadPath(trimmedURL) {
+		clean := filepath.Clean(trimmedURL)
+		a.ensureDownloadIndex()
+		a.dlIndexMu.RLock()
+		_, ok := a.dlIndexFiles[clean]
+		a.dlIndexMu.RUnlock()
+		if ok {
+			return clean
+		}
+		if st, err := os.Stat(clean); err == nil && !st.IsDir() && st.Size() > 0 {
+			return clean
+		}
+	}
+	stem := sanitizeFilename(episodeTitle)
+	if stem == "" {
+		return ""
+	}
+	feedDirName := sanitizeFilename(podcastTitle)
+	if p, _, ok := a.lookupDownloadIndex(feedDirName, stem); ok {
+		return p
+	}
+	return ""
+}
+
+func (a *App) episodeDownloaded(podcastTitle, episodeTitle, audioURL string) bool {
+	return a.findDownloadedEpisodePath(podcastTitle, episodeTitle, audioURL) != ""
 }
 
 func (a *App) downloadDir() string {
@@ -724,6 +1312,415 @@ func (a *App) downloadDir() string {
 		}
 	}
 	return filepath.Join(a.dataDir, "downloads", "播客")
+}
+
+func (a *App) ensureDownloadWorker() {
+	a.dlQueueOnce.Do(func() {
+		a.dlQueue = make(chan downloadRequest, 256)
+		go a.downloadWorkerLoop()
+	})
+}
+
+func (a *App) initDownloadWorker() {
+	a.ensureDownloadWorker()
+}
+
+func (a *App) downloadWorkerLoop() {
+	for {
+		select {
+		case <-a.ctx.Done():
+			return
+		case req := <-a.dlQueue:
+			a.runDownloadTask(req)
+			a.mu.RLock()
+			st := ""
+			if t, ok := a.downloads[req.epID]; ok && t != nil {
+				st = t.Status
+			}
+			a.mu.RUnlock()
+			if st == "" || st == "paused" || st == "cancelled" {
+				timer := time.NewTimer(350 * time.Millisecond)
+				select {
+				case <-a.ctx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
+			}
+		}
+	}
+}
+
+func (a *App) isDownloadPartActive(partPath string) bool {
+	cleanPart := filepath.Clean(partPath)
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	for _, t := range a.downloads {
+		if (t.Status == "downloading" || t.Status == "queued" || t.Status == "paused") && t.Path != "" && filepath.Clean(t.Path+".part") == cleanPart {
+			return true
+		}
+	}
+	return false
+}
+
+// cleanupPartFiles removes unfinished .part download remnants left by reboots or crashes.
+func (a *App) cleanupPartFiles() int {
+	removed := 0
+	for _, root := range a.allowedDownloadDirs() {
+		if _, err := os.Stat(root); err != nil {
+			continue
+		}
+		_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+			if err != nil || d == nil {
+				return nil
+			}
+			if d.IsDir() {
+				rel, relErr := filepath.Rel(root, p)
+				if relErr == nil && strings.Count(rel, string(filepath.Separator)) >= 2 {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if strings.HasSuffix(strings.ToLower(d.Name()), ".part") {
+				if a.isDownloadPartActive(p) {
+					return nil
+				}
+				if rmErr := os.Remove(p); rmErr == nil {
+					removed++
+					if a.log != nil {
+						a.log.Infof("[Download] 清理未完成残留文件: %s", p)
+					}
+				}
+			}
+			return nil
+		})
+	}
+	return removed
+}
+
+func (a *App) syncDownloadedState() {
+	a.refreshDownloadIndex()
+
+	a.dlIndexMu.RLock()
+	byKey := a.dlIndexByKey
+	files := a.dlIndexFiles
+	a.dlIndexMu.RUnlock()
+
+	a.mu.Lock()
+	changed := false
+	for i := range a.podcasts {
+		feedTitle := a.podcasts[i].Title
+		feedDirName := sanitizeFilename(feedTitle)
+		for j := range a.podcasts[i].Episodes {
+			ep := &a.podcasts[i].Episodes[j]
+			var p string
+			var size int64
+			trimmedURL := strings.TrimSpace(ep.AudioURL)
+			if trimmedURL != "" && filepath.IsAbs(trimmedURL) {
+				clean := filepath.Clean(trimmedURL)
+				if item, ok := files[clean]; ok {
+					p = clean
+					size = item.FileSize
+				}
+			}
+			if p == "" {
+				stem := sanitizeFilename(ep.Title)
+				if stem != "" {
+					if feedDirName != "" {
+						p = byKey[feedDirName+"\x00"+stem]
+					}
+					if p == "" {
+						p = byKey["\x00"+stem]
+					}
+					if p != "" {
+						if item, ok := files[p]; ok {
+							size = item.FileSize
+						}
+					}
+				}
+			}
+			dl := p != ""
+			if ep.Downloaded != dl || (dl && ep.FileSize != size) || (!dl && ep.FileSize != 0) {
+				ep.Downloaded = dl
+				ep.FileSize = size
+				changed = true
+			}
+		}
+	}
+	if changed {
+		_ = a.persistPodcastsLocked()
+	}
+	a.mu.Unlock()
+}
+
+func isAudioFilename(name string) bool {
+	ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(name)), ".")
+	for _, okExt := range supportedDownloadExts {
+		if ext == okExt {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *App) scanDownloadedEpisodes() []DownloadedEpisode {
+	type subMeta struct {
+		feedTitle string
+		epTitle   string
+		audioURL  string
+		duration  string
+	}
+	a.refreshDownloadIndex()
+	byPath := make(map[string]subMeta)
+
+	a.mu.RLock()
+	podcasts := append([]PodcastFeed(nil), a.podcasts...)
+	a.mu.RUnlock()
+
+	for _, f := range podcasts {
+		for _, ep := range f.Episodes {
+			if p := a.findDownloadedEpisodePath(f.Title, ep.Title, ep.AudioURL); p != "" {
+				clean := filepath.Clean(p)
+				if _, exists := byPath[clean]; !exists {
+					byPath[clean] = subMeta{
+						feedTitle: f.Title,
+						epTitle:   ep.Title,
+						audioURL:  ep.AudioURL,
+						duration:  ep.Duration,
+					}
+				}
+			}
+		}
+	}
+
+	a.dlIndexMu.RLock()
+	out := make([]DownloadedEpisode, 0, len(a.dlIndexFiles))
+	for clean, item := range a.dlIndexFiles {
+		if meta, ok := byPath[clean]; ok {
+			item.FeedTitle = meta.feedTitle
+			item.Title = meta.epTitle
+			item.AudioURL = meta.audioURL
+			item.Duration = meta.duration
+		}
+		out = append(out, item)
+	}
+	a.dlIndexMu.RUnlock()
+
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].ModTime != out[j].ModTime {
+			return out[i].ModTime > out[j].ModTime
+		}
+		if out[i].FeedTitle != out[j].FeedTitle {
+			return out[i].FeedTitle < out[j].FeedTitle
+		}
+		return out[i].Title < out[j].Title
+	})
+	return out
+}
+
+func (a *App) exportDownloadStatus() {
+	cmdDir := a.uiCmdDir()
+	_ = os.MkdirAll(cmdDir, 0755)
+	statusPath := filepath.Join(cmdDir, "download_status")
+
+	a.mu.RLock()
+	tasks := make([]DownloadTask, 0, len(a.downloads))
+	var activeCount, pausedCount, doneCount, failedCount int
+	var curTask *DownloadTask
+	for _, t := range a.downloads {
+		cp := *t
+		tasks = append(tasks, cp)
+		switch cp.Status {
+		case "downloading", "queued":
+			activeCount++
+			if cp.Status == "downloading" || curTask == nil {
+				c := cp
+				curTask = &c
+			}
+		case "paused":
+			pausedCount++
+		case "completed":
+			doneCount++
+		case "failed":
+			failedCount++
+		}
+	}
+	a.mu.RUnlock()
+
+	sort.Slice(tasks, func(i, j int) bool {
+		prio := func(s string) int {
+			switch s {
+			case "downloading":
+				return 0
+			case "queued":
+				return 1
+			case "paused":
+				return 2
+			case "failed":
+				return 3
+			case "completed":
+				return 4
+			default:
+				return 5
+			}
+		}
+		pi, pj := prio(tasks[i].Status), prio(tasks[j].Status)
+		if pi != pj {
+			return pi < pj
+		}
+		if tasks[i].UpdatedAt != tasks[j].UpdatedAt {
+			return tasks[i].UpdatedAt > tasks[j].UpdatedAt
+		}
+		return tasks[i].Title < tasks[j].Title
+	})
+
+	state := "idle"
+	pct := 0
+	curFeed := ""
+	curTitle := ""
+	msg := "空闲"
+	if curTask != nil {
+		state = curTask.Status
+		pct = int(curTask.Progress + 0.5)
+		if pct < 0 {
+			pct = 0
+		}
+		if pct > 100 {
+			pct = 100
+		}
+		curFeed = cleanPipeField(curTask.FeedTitle)
+		curTitle = cleanPipeField(curTask.Title)
+		if curTask.Status == "downloading" {
+			msg = fmt.Sprintf("下载中 %d%%", pct)
+		} else {
+			msg = "等待下载"
+		}
+	} else if pausedCount > 0 && failedCount == 0 && doneCount == 0 {
+		state = "paused"
+		msg = fmt.Sprintf("已暂停 %d 个", pausedCount)
+	} else if failedCount > 0 && doneCount == 0 {
+		state = "error"
+		msg = fmt.Sprintf("%d 个下载失败", failedCount)
+	} else if doneCount > 0 {
+		state = "done"
+		pct = 100
+		msg = fmt.Sprintf("已完成 %d 个", doneCount)
+	}
+
+	var sb strings.Builder
+	sb.WriteString(fmt.Sprintf("active=%d|done=%d|failed=%d|offline=%d|state=%s|pct=%d|feed=%s|title=%s|msg=%s\n",
+		activeCount, doneCount, failedCount, a.dlOfflineCount.Load(), state, pct, curFeed, curTitle, cleanPipeField(msg)))
+	for i, t := range tasks {
+		if i >= 24 {
+			break
+		}
+		p := int(t.Progress + 0.5)
+		if p < 0 {
+			p = 0
+		}
+		if p > 100 {
+			p = 100
+		}
+		detail := ""
+		if t.Status == "failed" && t.Error != "" {
+			detail = cleanPipeField(t.Error)
+		} else if t.Status == "completed" {
+			sz := t.TotalBytes
+			if sz <= 0 {
+				sz = t.Written
+			}
+			if sz > 0 {
+				detail = fmt.Sprintf("%.1fMB", float64(sz)/(1024*1024))
+			}
+		} else if t.TotalBytes > 0 {
+			detail = fmt.Sprintf("%.1fMB/%.1fMB", float64(t.Written)/(1024*1024), float64(t.TotalBytes)/(1024*1024))
+		} else if t.Written > 0 {
+			detail = fmt.Sprintf("%.1fMB", float64(t.Written)/(1024*1024))
+		}
+		sb.WriteString(fmt.Sprintf("%s | %d | %s | %s | %s\n",
+			t.Status, p, cleanPipeField(t.FeedTitle), cleanPipeField(t.Title), detail))
+	}
+
+	_ = os.WriteFile(statusPath+".next", []byte(sb.String()), 0644)
+	_ = os.Rename(statusPath+".next", statusPath)
+}
+
+func cleanPipeField(s string) string {
+	s = strings.ReplaceAll(s, "|", "-")
+	s = strings.ReplaceAll(s, "\t", " ")
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	return strings.TrimSpace(s)
+}
+
+func (a *App) DeleteDownloadedEpisode(podcastTitle, epTitle, audioURL, localPath string) error {
+	target := strings.TrimSpace(localPath)
+	if target != "" {
+		if !a.isAllowedDownloadPath(target) {
+			return errors.New("禁止删除下载目录以外的文件")
+		}
+		target = filepath.Clean(target)
+	} else {
+		target = a.findDownloadedEpisodePath(podcastTitle, epTitle, audioURL)
+	}
+	if target == "" {
+		return errors.New("未找到对应的离线单集文件")
+	}
+
+	if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	_ = os.Remove(target + ".part")
+	// Remove parent feed directory if it became empty.
+	parent := filepath.Dir(target)
+	for _, root := range a.allowedDownloadDirs() {
+		if filepath.Dir(parent) == root {
+			_ = os.Remove(parent)
+			break
+		}
+	}
+
+	if a.log != nil {
+		a.log.Infof("[Download] 已删除离线单集: %s (%s)", epTitle, target)
+	}
+	a.refreshDownloadIndex()
+
+	cleanTarget := filepath.Clean(target)
+	a.mu.Lock()
+	for id, t := range a.downloads {
+		if (t.Path != "" && filepath.Clean(t.Path) == cleanTarget) ||
+			(audioURL != "" && t.AudioURL == audioURL) ||
+			(epTitle != "" && t.Title == epTitle && (podcastTitle == "" || t.FeedTitle == podcastTitle)) {
+			delete(a.downloads, id)
+		}
+	}
+	changed := false
+	for i := range a.podcasts {
+		if podcastTitle != "" && a.podcasts[i].Title != podcastTitle {
+			continue
+		}
+		for j := range a.podcasts[i].Episodes {
+			ep := &a.podcasts[i].Episodes[j]
+			if (audioURL != "" && ep.AudioURL == audioURL) ||
+				(epTitle != "" && ep.Title == epTitle) {
+				stillExists := a.findDownloadedEpisodePath(a.podcasts[i].Title, ep.Title, ep.AudioURL) != ""
+				if !stillExists && (ep.Downloaded || ep.FileSize != 0) {
+					ep.Downloaded = false
+					ep.FileSize = 0
+					changed = true
+				}
+			}
+		}
+	}
+	if changed {
+		_ = a.persistPodcastsLocked()
+	}
+	a.mu.Unlock()
+
+	a.exportEpisodesText()
+	a.exportDownloadsText()
+	a.exportDownloadStatus()
+	return nil
 }
 
 // --- Download ---
@@ -736,142 +1733,600 @@ func downloadExt(raw string) string {
 	return ext
 }
 
+func (a *App) matchPodcastEpisodeIDLocked(podcastTitle, epTitle, audioURL string) string {
+	for _, f := range a.podcasts {
+		if podcastTitle != "" && f.Title != podcastTitle {
+			continue
+		}
+		for _, ep := range f.Episodes {
+			if (audioURL != "" && ep.AudioURL == audioURL) || (epTitle != "" && ep.Title == epTitle) {
+				if ep.ID != "" {
+					return ep.ID
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func (a *App) findDownloadTaskIDLocked(feedTitle, epTitle string) string {
+	wantFeed := cleanPipeField(feedTitle)
+	wantTitle := cleanPipeField(epTitle)
+	if wantTitle == "" {
+		return ""
+	}
+	for id, t := range a.downloads {
+		if cleanPipeField(t.Title) == wantTitle &&
+			(wantFeed == "" || cleanPipeField(t.FeedTitle) == wantFeed) {
+			return id
+		}
+	}
+	for id, t := range a.downloads {
+		if strings.HasPrefix(cleanPipeField(t.Title), wantTitle) &&
+			(wantFeed == "" || cleanPipeField(t.FeedTitle) == wantFeed) {
+			return id
+		}
+	}
+	return ""
+}
+
+func (a *App) cancelActiveDownloadIfMatch(epID string) {
+	a.dlActiveMu.Lock()
+	cancel := a.dlActiveCancel
+	match := a.dlActiveID == epID && cancel != nil
+	a.dlActiveMu.Unlock()
+	if match {
+		cancel()
+	}
+}
+
+func (a *App) PauseDownloadTask(feedTitle, epTitle string) {
+	a.mu.Lock()
+	epID := a.findDownloadTaskIDLocked(feedTitle, epTitle)
+	if epID == "" {
+		a.mu.Unlock()
+		return
+	}
+	t := a.downloads[epID]
+	if t.Status != "downloading" && t.Status != "queued" {
+		a.mu.Unlock()
+		return
+	}
+	if a.dlPausedIDs == nil {
+		a.dlPausedIDs = make(map[string]bool)
+	}
+	a.dlPausedIDs[epID] = true
+	t.Status = "paused"
+	t.Error = ""
+	t.UpdatedAt = time.Now().Unix()
+	title := t.Title
+	a.mu.Unlock()
+
+	a.cancelActiveDownloadIfMatch(epID)
+	if a.log != nil {
+		a.log.Infof("[Download] 已暂停下载: %s", title)
+	}
+	a.exportDownloadStatus()
+}
+
+func (a *App) PauseAllDownloads() int {
+	a.mu.Lock()
+	if a.dlPausedIDs == nil {
+		a.dlPausedIDs = make(map[string]bool)
+	}
+	var pausedIDs []string
+	now := time.Now().Unix()
+	for id, t := range a.downloads {
+		if t == nil {
+			continue
+		}
+		if t.Status == "downloading" || t.Status == "queued" {
+			a.dlPausedIDs[id] = true
+			t.Status = "paused"
+			t.Error = ""
+			t.UpdatedAt = now
+			pausedIDs = append(pausedIDs, id)
+		}
+	}
+	a.mu.Unlock()
+
+	if len(pausedIDs) == 0 {
+		return 0
+	}
+	a.dlActiveMu.Lock()
+	cancel := a.dlActiveCancel
+	activeID := a.dlActiveID
+	a.dlActiveMu.Unlock()
+	if cancel != nil {
+		for _, id := range pausedIDs {
+			if id == activeID {
+				cancel()
+				break
+			}
+		}
+	}
+	if a.log != nil {
+		a.log.Infof("[Download] 已全部暂停下载 (%d 项)", len(pausedIDs))
+	}
+	a.exportDownloadStatus()
+	return len(pausedIDs)
+}
+
+func (a *App) ResumeDownloadTask(feedTitle, epTitle string) {
+	a.mu.Lock()
+	epID := a.findDownloadTaskIDLocked(feedTitle, epTitle)
+	if epID == "" {
+		a.mu.Unlock()
+		return
+	}
+	t := a.downloads[epID]
+	if t.Status != "paused" && t.Status != "failed" && t.Status != "cancelled" {
+		a.mu.Unlock()
+		return
+	}
+	if a.dlPausedIDs != nil {
+		delete(a.dlPausedIDs, epID)
+	}
+	t.Status = "queued"
+	t.Error = ""
+	t.UpdatedAt = time.Now().Unix()
+	req := downloadRequest{
+		podcastTitle: t.FeedTitle,
+		epTitle:      t.Title,
+		audioURL:     t.AudioURL,
+		epID:         epID,
+	}
+	a.mu.Unlock()
+
+	a.ensureDownloadWorker()
+	a.exportDownloadStatus()
+	select {
+	case a.dlQueue <- req:
+		if a.log != nil {
+			a.log.Infof("[Download] 继续下载: %s", req.epTitle)
+		}
+	default:
+		a.failDownload(epID, errors.New("下载队列已满，请稍后再试"))
+	}
+}
+
+func (a *App) DeleteDownloadTask(feedTitle, epTitle string) {
+	a.mu.Lock()
+	epID := a.findDownloadTaskIDLocked(feedTitle, epTitle)
+	if epID == "" {
+		a.mu.Unlock()
+		return
+	}
+	cp := *a.downloads[epID]
+	delete(a.downloads, epID)
+	if a.dlPausedIDs != nil {
+		delete(a.dlPausedIDs, epID)
+	}
+	a.mu.Unlock()
+
+	a.cancelActiveDownloadIfMatch(epID)
+	if cp.Status != "completed" && cp.Path != "" {
+		partPath := cp.Path + ".part"
+		if a.isAllowedDownloadPath(partPath) {
+			_ = os.Remove(partPath)
+			parent := filepath.Dir(cp.Path)
+			for _, root := range a.allowedDownloadDirs() {
+				if filepath.Dir(parent) == root {
+					_ = os.Remove(parent)
+					break
+				}
+			}
+		}
+	}
+	if a.log != nil {
+		a.log.Infof("[Download] 已删除下载任务: %s", cp.Title)
+	}
+	a.exportDownloadStatus()
+}
+
 func (a *App) DownloadEpisode(podcastTitle, epTitle, audioURL, epID string) {
 	if err := validateHTTPURL(audioURL); err != nil {
-		a.log.Warnf("拒绝下载非法地址: %v", err)
+		if a.log != nil {
+			a.log.Warnf("拒绝下载非法地址: %v", err)
+		}
 		return
 	}
 	if looksLikeHLSURL(audioURL) {
-		a.log.Warnf("暂不支持直接下载 HLS 单集: %s", epTitle)
+		if a.log != nil {
+			a.log.Warnf("暂不支持直接下载 HLS 单集: %s", epTitle)
+		}
 		return
+	}
+	a.ensureDownloadWorker()
+
+	a.mu.Lock()
+	if epID == "" {
+		epID = a.matchPodcastEpisodeIDLocked(podcastTitle, epTitle, audioURL)
 	}
 	if epID == "" {
 		epID = "ep_" + stableHash(audioURL, 16)
 	}
-	a.mu.Lock()
-	if _, exists := a.downloads[epID]; exists {
-		a.mu.Unlock()
-		return
+	if a.dlPausedIDs != nil {
+		delete(a.dlPausedIDs, epID)
 	}
-	task := &DownloadTask{EpisodeID: epID, Title: epTitle, Status: "downloading"}
+	var prevWritten, prevTotal int64
+	var prevProgress float64
+	if existing, exists := a.downloads[epID]; exists {
+		if existing.Status == "queued" || existing.Status == "downloading" {
+			a.mu.Unlock()
+			return
+		}
+		if existing.Status == "paused" {
+			prevWritten = existing.Written
+			prevTotal = existing.TotalBytes
+			prevProgress = existing.Progress
+		}
+	}
+	targetDir := filepath.Join(a.downloadDir(), sanitizeFilename(podcastTitle))
+	destFile := filepath.Join(targetDir, sanitizeFilename(epTitle)+"."+downloadExt(audioURL))
+	task := &DownloadTask{
+		EpisodeID:  epID,
+		FeedTitle:  podcastTitle,
+		Title:      epTitle,
+		AudioURL:   audioURL,
+		Progress:   prevProgress,
+		Written:    prevWritten,
+		TotalBytes: prevTotal,
+		Status:     "queued",
+		Path:       destFile,
+		UpdatedAt:  time.Now().Unix(),
+	}
 	a.downloads[epID] = task
 	a.mu.Unlock()
 
-	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				a.updateDownload(epID, func(t *DownloadTask) {
-					t.Status = "failed"
-					t.Error = fmt.Sprintf("panic: %v", r)
-				})
+	a.exportDownloadStatus()
+	select {
+	case a.dlQueue <- downloadRequest{
+		podcastTitle: podcastTitle,
+		epTitle:      epTitle,
+		audioURL:     audioURL,
+		epID:         epID,
+	}:
+	default:
+		a.failDownload(epID, errors.New("下载队列已满，请稍后再试"))
+	}
+}
+
+func (a *App) runDownloadTask(req downloadRequest) {
+	a.dlWg.Add(1)
+	defer a.dlWg.Done()
+
+	podcastTitle := req.podcastTitle
+	epTitle := req.epTitle
+	audioURL := req.audioURL
+	epID := req.epID
+
+	defer func() {
+		if r := recover(); r != nil {
+			a.updateDownload(epID, func(t *DownloadTask) {
+				t.Status = "failed"
+				t.Error = fmt.Sprintf("panic: %v", r)
+				t.UpdatedAt = time.Now().Unix()
+			})
+			a.exportDownloadStatus()
+			if a.log != nil {
 				a.log.Errorf("下载 panic: %v", r)
 			}
-		}()
+		}
+	}()
 
-		targetDir := filepath.Join(a.downloadDir(), sanitizeFilename(podcastTitle))
-		if err := os.MkdirAll(targetDir, 0755); err != nil {
-			a.updateDownload(epID, func(t *DownloadTask) { t.Status = "failed"; t.Error = err.Error() })
+	a.mu.RLock()
+	taskNow, exists := a.downloads[epID]
+	pausedBeforeStart := !exists || (a.dlPausedIDs != nil && a.dlPausedIDs[epID]) || taskNow.Status == "paused"
+	a.mu.RUnlock()
+	if pausedBeforeStart {
+		return
+	}
+
+	targetDir := filepath.Join(a.downloadDir(), sanitizeFilename(podcastTitle))
+	if err := os.MkdirAll(targetDir, 0755); err != nil {
+		a.failDownload(epID, err)
+		return
+	}
+	ext := downloadExt(audioURL)
+	destFile := filepath.Join(targetDir, sanitizeFilename(epTitle)+"."+ext)
+	if existingPath := a.findDownloadedEpisodePath(podcastTitle, epTitle, audioURL); existingPath != "" {
+		destFile = existingPath
+	}
+
+	if st, err := os.Stat(destFile); err == nil && st.Size() > 0 {
+		if a.log != nil {
+			a.log.Infof("[Download] 已存在跳过: %s -> %s (%d 字节)", epTitle, destFile, st.Size())
+		}
+		a.updateDownload(epID, func(t *DownloadTask) {
+			t.Status = "completed"
+			t.Progress = 100
+			t.Written = st.Size()
+			t.TotalBytes = st.Size()
+			t.Path = destFile
+			t.Error = ""
+			t.UpdatedAt = time.Now().Unix()
+		})
+		a.markEpisodeDownloaded(podcastTitle, epTitle, audioURL, epID, st.Size())
+		a.exportEpisodesText()
+		a.exportDownloadsText()
+		a.exportDownloadStatus()
+		return
+	}
+
+	const minFreeReserve = uint64(64 << 20)
+	if freeBytes, known, ferr := freeSpaceBytes(targetDir); ferr == nil && known && freeBytes < minFreeReserve {
+		a.failDownload(epID, fmt.Errorf("存储空间不足（剩余 %.1fMB，至少需 64MB）", float64(freeBytes)/(1024*1024)))
+		return
+	}
+
+	a.updateDownload(epID, func(t *DownloadTask) {
+		t.Status = "downloading"
+		t.Error = ""
+		t.Path = destFile
+		t.UpdatedAt = time.Now().Unix()
+	})
+	a.exportDownloadStatus()
+
+	tempFile := destFile + ".part"
+	ctx, cancel := context.WithTimeout(a.ctx, 30*time.Minute)
+	a.dlActiveMu.Lock()
+	a.dlActiveID = epID
+	a.dlActiveCancel = cancel
+	a.dlActiveMu.Unlock()
+	defer func() {
+		a.dlActiveMu.Lock()
+		if a.dlActiveID == epID {
+			a.dlActiveID = ""
+			a.dlActiveCancel = nil
+		}
+		a.dlActiveMu.Unlock()
+		cancel()
+	}()
+
+	var resumeOffset int64
+	if st, serr := os.Stat(tempFile); serr == nil && st.Size() > 0 {
+		resumeOffset = st.Size()
+	}
+
+	var resp *http.Response
+	var err error
+	var written int64
+	var out *os.File
+
+	if resumeOffset > 0 {
+		if a.log != nil {
+			a.log.Infof("[Download] 断点续传: %s (已下载 %.1fMB)", epTitle, float64(resumeOffset)/(1024*1024))
+		}
+		resp, err = a.openUpstream(ctx, audioURL, fmt.Sprintf("bytes=%d-", resumeOffset))
+		if err == nil && resp.StatusCode == http.StatusPartialContent {
+			written = resumeOffset
+			out, err = os.OpenFile(tempFile, os.O_WRONLY|os.O_APPEND, 0644)
+			if err != nil {
+				resp.Body.Close()
+				a.failDownload(epID, err)
+				return
+			}
+		} else if err == nil {
+			written = 0
+			out, err = os.Create(tempFile)
+			if err != nil {
+				resp.Body.Close()
+				a.failDownload(epID, err)
+				return
+			}
+		} else if ctx.Err() == nil {
+			_ = os.Remove(tempFile)
+			resumeOffset = 0
+			if a.log != nil {
+				a.log.Infof("[Download] 开始下载: %s -> %s", epTitle, destFile)
+			}
+			resp, err = a.openUpstream(ctx, audioURL, "")
+		}
+	} else {
+		if a.log != nil {
+			a.log.Infof("[Download] 开始下载: %s -> %s", epTitle, destFile)
+		}
+		resp, err = a.openUpstream(ctx, audioURL, "")
+	}
+
+	if err != nil {
+		a.mu.RLock()
+		_, stillExists := a.downloads[epID]
+		isPaused := a.dlPausedIDs != nil && a.dlPausedIDs[epID]
+		a.mu.RUnlock()
+		if !stillExists || isPaused {
 			return
 		}
-		ext := downloadExt(audioURL)
-		destFile := filepath.Join(targetDir, sanitizeFilename(epTitle)+"."+ext)
-		if st, err := os.Stat(destFile); err == nil && st.Size() > 0 {
+		a.failDownload(epID, err)
+		return
+	}
+	defer resp.Body.Close()
+	ct := normalizeContentType(resp.Header.Get("Content-Type"))
+	if ct == "text/html" {
+		if out != nil {
+			_ = out.Close()
+		}
+		a.failDownload(epID, errors.New("下载地址返回网页而不是音频"))
+		return
+	}
+	total := resp.ContentLength
+	if written > 0 && total > 0 {
+		total += written
+	}
+	remaining := total - written
+	if remaining > 0 {
+		if freeBytes, known, ferr := freeSpaceBytes(targetDir); ferr == nil && known && uint64(remaining)+(32<<20) > freeBytes {
+			if out != nil {
+				_ = out.Close()
+			}
+			a.failDownload(epID, fmt.Errorf("存储空间不足（需 %.1fMB，剩余 %.1fMB）",
+				float64(remaining)/(1024*1024), float64(freeBytes)/(1024*1024)))
+			return
+		}
+	}
+	if out == nil {
+		out, err = os.Create(tempFile)
+		if err != nil {
+			a.failDownload(epID, err)
+			return
+		}
+	}
+	a.updateDownload(epID, func(t *DownloadTask) {
+		t.TotalBytes = total
+		t.Written = written
+		if total > 0 {
+			t.Progress = float64(written) / float64(total) * 100
+		}
+		t.UpdatedAt = time.Now().Unix()
+	})
+	a.exportDownloadStatus()
+
+	bw := bufio.NewWriterSize(out, 128<<10)
+	buf := make([]byte, 64<<10)
+	lastUpdate := time.Now()
+	for {
+		chunkStart := time.Now()
+		n, er := resp.Body.Read(buf)
+		if n > 0 {
+			nw, ew := bw.Write(buf[:n])
+			written += int64(nw)
+			if ew != nil {
+				err = ew
+				break
+			}
+			if time.Since(lastUpdate) > 500*time.Millisecond {
+				a.updateDownload(epID, func(t *DownloadTask) {
+					t.Written = written
+					if total > 0 {
+						t.Progress = float64(written) / float64(total) * 100
+					}
+					t.UpdatedAt = time.Now().Unix()
+				})
+				a.exportDownloadStatus()
+				lastUpdate = time.Now()
+			}
+			if limitKBps := a.getPlayDownloadLimitKBps(); limitKBps > 0 {
+				if snap := a.session.snapshot(); snap.Active && !snap.Paused && nw > 0 {
+					targetDur := time.Duration(nw) * time.Second / time.Duration(limitKBps*1024)
+					if elapsed := time.Since(chunkStart); elapsed < targetDur {
+						timer := time.NewTimer(targetDur - elapsed)
+						select {
+						case <-ctx.Done():
+							timer.Stop()
+							err = ctx.Err()
+						case <-timer.C:
+						}
+						if err != nil {
+							break
+						}
+					}
+				}
+			}
+		}
+		if er != nil {
+			if er != io.EOF {
+				err = er
+			}
+			break
+		}
+	}
+	flushErr := bw.Flush()
+	if err == nil {
+		err = flushErr
+	}
+	closeErr := out.Close()
+	if err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		a.mu.RLock()
+		_, stillExists := a.downloads[epID]
+		isPaused := a.dlPausedIDs != nil && a.dlPausedIDs[epID]
+		a.mu.RUnlock()
+		if !stillExists {
+			_ = os.Remove(tempFile)
+			return
+		}
+		if isPaused {
 			a.updateDownload(epID, func(t *DownloadTask) {
-				t.Status = "completed"
-				t.Progress = 100
-				t.Written = st.Size()
-				t.TotalBytes = st.Size()
-				t.Path = destFile
+				t.Status = "paused"
+				t.Written = written
+				if total > 0 {
+					t.Progress = float64(written) / float64(total) * 100
+				}
+				t.Error = ""
+				t.UpdatedAt = time.Now().Unix()
+			})
+			a.exportDownloadStatus()
+			return
+		}
+		_ = os.Remove(tempFile)
+		if ctx.Err() != nil && a.ctx != nil && a.ctx.Err() != nil {
+			a.updateDownload(epID, func(t *DownloadTask) {
+				t.Status = "cancelled"
+				t.Error = "退出菜单已取消"
+				t.UpdatedAt = time.Now().Unix()
 			})
 			return
 		}
-		tempFile := destFile + ".part"
-
-		ctx, cancel := context.WithTimeout(a.ctx, 30*time.Minute)
-		defer cancel()
-		resp, err := a.openUpstream(ctx, audioURL, "")
-		if err != nil {
-			a.failDownload(epID, err)
-			return
+		a.failDownload(epID, err)
+		return
+	}
+	if err := os.Rename(tempFile, destFile); err != nil {
+		_ = os.Remove(tempFile)
+		a.failDownload(epID, err)
+		return
+	}
+	a.refreshDownloadIndex()
+	a.updateDownload(epID, func(t *DownloadTask) {
+		t.Progress = 100
+		t.Written = written
+		t.Status = "completed"
+		t.Error = ""
+		t.Path = destFile
+		if t.TotalBytes <= 0 {
+			t.TotalBytes = written
 		}
-		defer resp.Body.Close()
-		ct := normalizeContentType(resp.Header.Get("Content-Type"))
-		if ct == "text/html" {
-			a.failDownload(epID, errors.New("下载地址返回网页而不是音频"))
-			return
-		}
-		out, err := os.Create(tempFile)
-		if err != nil {
-			a.failDownload(epID, err)
-			return
-		}
-		total := resp.ContentLength
-		a.updateDownload(epID, func(t *DownloadTask) { t.TotalBytes = total })
-		buf := make([]byte, 32<<10)
-		var written int64
-		lastUpdate := time.Now()
-		for {
-			n, er := resp.Body.Read(buf)
-			if n > 0 {
-				nw, ew := out.Write(buf[:n])
-				written += int64(nw)
-				if ew != nil {
-					err = ew
-					break
-				}
-				if time.Since(lastUpdate) > 500*time.Millisecond {
-					a.updateDownload(epID, func(t *DownloadTask) {
-						t.Written = written
-						if total > 0 {
-							t.Progress = float64(written) / float64(total) * 100
-						}
-					})
-					lastUpdate = time.Now()
-				}
-			}
-			if er != nil {
-				if er != io.EOF {
-					err = er
-				}
-				break
-			}
-		}
-		closeErr := out.Close()
-		if err == nil {
-			err = closeErr
-		}
-		if err != nil {
-			_ = os.Remove(tempFile)
-			a.failDownload(epID, err)
-			return
-		}
-		if err := os.Rename(tempFile, destFile); err != nil {
-			_ = os.Remove(tempFile)
-			a.failDownload(epID, err)
-			return
-		}
-		a.updateDownload(epID, func(t *DownloadTask) {
-			t.Progress = 100
-			t.Written = written
-			t.Status = "completed"
-			t.Path = destFile
-			if t.TotalBytes <= 0 {
-				t.TotalBytes = written
-			}
-		})
+		t.UpdatedAt = time.Now().Unix()
+	})
+	if a.log != nil {
 		a.log.Infof("下载完成: %s -> %s (%d 字节)", epTitle, destFile, written)
+	}
 
-		a.mu.Lock()
-		for i := range a.podcasts {
-			for j := range a.podcasts[i].Episodes {
-				if a.podcasts[i].Episodes[j].ID == epID {
-					a.podcasts[i].Episodes[j].Downloaded = true
+	a.markEpisodeDownloaded(podcastTitle, epTitle, audioURL, epID, written)
+	a.cacheFeedCoverForOffline(podcastTitle)
+	a.exportEpisodesText()
+	a.exportDownloadsText()
+	a.exportDownloadStatus()
+}
+
+func (a *App) markEpisodeDownloaded(podcastTitle, epTitle, audioURL, epID string, size int64) {
+	a.mu.Lock()
+	changed := false
+	for i := range a.podcasts {
+		if podcastTitle != "" && a.podcasts[i].Title != podcastTitle {
+			continue
+		}
+		for j := range a.podcasts[i].Episodes {
+			ep := &a.podcasts[i].Episodes[j]
+			matched := ep.ID == epID || (audioURL != "" && ep.AudioURL == audioURL)
+			if !matched && podcastTitle != "" && a.podcasts[i].Title == podcastTitle && epTitle != "" && ep.Title == epTitle {
+				matched = true
+			}
+			if matched {
+				if !ep.Downloaded || ep.FileSize != size {
+					ep.Downloaded = true
+					ep.FileSize = size
+					changed = true
 				}
 			}
 		}
+	}
+	if changed {
 		_ = a.persistPodcastsLocked()
-		a.mu.Unlock()
-	}()
+	}
+	a.mu.Unlock()
 }
 
 func (a *App) updateDownload(id string, fn func(*DownloadTask)) {
@@ -886,8 +2341,12 @@ func (a *App) failDownload(id string, err error) {
 	a.updateDownload(id, func(t *DownloadTask) {
 		t.Status = "failed"
 		t.Error = err.Error()
+		t.UpdatedAt = time.Now().Unix()
 	})
-	a.log.Warnf("下载失败: %v", err)
+	a.exportDownloadStatus()
+	if a.log != nil {
+		a.log.Warnf("下载失败: %v", err)
+	}
 }
 
 // --- Radio Browser search ---
