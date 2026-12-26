@@ -42,6 +42,7 @@ cleanup() {
     trap '' HUP INT TERM
     stop_child "$command_pid"
     if [ "$wifi_started" = yes ]; then
+        wl_cmd PM 0 >/dev/null 2>&1 || true
         wifi_deconfigure
         stop_child "$wpa_pid"
         ifconfig wlan0 down 2>/dev/null
@@ -50,6 +51,39 @@ cleanup() {
         rm -f "$work_dir"/wlan0 "$work_dir"/wifi.conf "$work_dir"/results
         rmdir "$work_dir" 2>/dev/null
     fi
+}
+
+wl_cmd() {
+    [ -n "$WL_BIN" ] || return 1
+    "$WL_BIN" -i wlan0 "$@" 2>/dev/null
+}
+
+wifi_init_radio_tuning() {
+    WL_BIN=$(command -v wl 2>/dev/null || true)
+    [ -n "$WL_BIN" ] || { emit INFO "wl tool unavailable"; return 0; }
+    orig_pm=$(wl_cmd PM | tr -d '\r\n')
+    orig_btc=$(wl_cmd btc_mode | tr -d '\r\n')
+    wl_cmd btc_mode 1 >/dev/null 2>&1 || true
+    if ! wl_cmd PM 2 >/dev/null 2>&1; then
+        wl_cmd PM 1 >/dev/null 2>&1 || true
+    fi
+    cur_pm=$(wl_cmd PM | tr -d '\r\n')
+    cur_btc=$(wl_cmd btc_mode | tr -d '\r\n')
+    emit INFO "wl init PM:${orig_pm:-?}->${cur_pm:-?} btc_mode:${orig_btc:-?}->${cur_btc:-?}"
+}
+
+wifi_set_pm() {
+    [ -n "$WL_BIN" ] || return 0
+    req="$1"
+    if [ "$req" = "2" ]; then
+        if ! wl_cmd PM 2 >/dev/null 2>&1; then
+            wl_cmd PM 1 >/dev/null 2>&1 || true
+        fi
+    else
+        wl_cmd PM 0 >/dev/null 2>&1 || true
+    fi
+    cur_pm=$(wl_cmd PM | tr -d '\r\n')
+    emit INFO "wl PM req=$req actual=${cur_pm:-?}"
 }
 
 extract_networks() {
@@ -87,6 +121,7 @@ start_dhcp_and_emit() {
             emit SSID "$cur_ssid"
             emit LINK "$bssid"
             emit STATUS "IPv4: $wifi_ip"
+            wifi_init_radio_tuning
             return 0
         fi
     fi
@@ -255,6 +290,10 @@ while IFS="$separator" read -r op address ssid password; do
         scan) wifi_scan ;;
         connect) wifi_connect ;;
         disconnect) wifi_disconnect ;;
+        pm)
+            wifi_set_pm "$address"
+            continue
+            ;;
         autoconnect)
             build_runtime_conf
             wifi reconfigure >&2

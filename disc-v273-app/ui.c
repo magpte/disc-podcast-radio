@@ -133,8 +133,13 @@ static lv_obj_t *set_vol_name_lbl;
 static lv_obj_t *set_vol_slider;
 static lv_obj_t *set_vol_lbl;
 static lv_obj_t *set_bri_lbl;
+static lv_obj_t *set_sleep_lbl;
+static lv_obj_t *set_bt_codec_lbl;
 static lv_obj_t *set_dl_limit_lbl;
 static unsigned int cur_brightness = 60;
+static const int auto_sleep_presets[] = {30, 60, 0};
+static const unsigned int auto_sleep_preset_count = (unsigned int)(sizeof(auto_sleep_presets) / sizeof(auto_sleep_presets[0]));
+static bool bt_restart_pending;
 static const int dl_limit_presets[] = {256, 512, 1024, 1536, 2048, 3072, 4096, 0};
 static const unsigned int dl_limit_preset_count = (unsigned int)(sizeof(dl_limit_presets) / sizeof(dl_limit_presets[0]));
 static bool vol_sync_pending;
@@ -1491,6 +1496,38 @@ static void set_bri_delta(lv_event_t *e)
     update_settings_labels();
 }
 
+static void set_auto_sleep_delta(lv_event_t *e)
+{
+    int delta = (int)(intptr_t)lv_event_get_user_data(e);
+    int cur = backend_get_auto_sleep_sec();
+    int cur_idx = 1; /* default 60s */
+    for (unsigned int i = 0; i < auto_sleep_preset_count; ++i) {
+        if (auto_sleep_presets[i] == cur) {
+            cur_idx = (int)i;
+            break;
+        }
+    }
+    int next_idx = (cur_idx + delta) % (int)auto_sleep_preset_count;
+    if (next_idx < 0)
+        next_idx += (int)auto_sleep_preset_count;
+    backend_request_set_auto_sleep_sec(auto_sleep_presets[next_idx]);
+    update_settings_labels();
+}
+
+static void set_bt_codec_toggle(lv_event_t *e)
+{
+    (void)e;
+    char cur[16];
+    backend_get_bt_codec(cur, sizeof(cur));
+    const char *next = (strcasecmp(cur, "aac") == 0) ? "sbc" : "aac";
+    backend_request_set_bt_codec(next);
+    update_settings_labels();
+    if (wireless_bt_running()) {
+        wireless_stop_bt_async();
+        bt_restart_pending = true;
+    }
+}
+
 static void format_dl_limit(int kbps, char *buf, size_t sz)
 {
     if (!buf || sz == 0)
@@ -1543,7 +1580,7 @@ static void show_about(lv_event_t *e)
     char fw[32];
     read_fw_version(fw, sizeof(fw));
     char msg[160];
-    snprintf(msg, sizeof(msg), "播客收音机 v%s\n固件版本: %s\n音频引擎: FFmpeg 4.2 / 48kHz\n数据目录: TF 卡 apps/", APP_VERSION, fw);
+    snprintf(msg, sizeof(msg), "播客收音机 v%s\n固件版本: %s\n音频引擎: FFmpeg 4.2 / 原生直通\n数据目录: TF 卡 apps/", APP_VERSION, fw);
     show_info_modal("关于", msg);
 }
 
@@ -1567,6 +1604,16 @@ static void update_settings_labels(void)
     }
     if (set_bri_lbl)
         lv_label_set_text_fmt(set_bri_lbl, "%u%%", cur_brightness);
+    if (set_sleep_lbl) {
+        int s = backend_get_auto_sleep_sec();
+        const char *stxt = (s <= 0) ? "常亮" : ((s == 30) ? "30秒" : "60秒");
+        set_label_if_changed(set_sleep_lbl, stxt);
+    }
+    if (set_bt_codec_lbl) {
+        char codec[16];
+        backend_get_bt_codec(codec, sizeof(codec));
+        set_label_if_changed(set_bt_codec_lbl, (strcasecmp(codec, "aac") == 0) ? "AAC" : "SBC");
+    }
     if (set_dl_limit_lbl) {
         char lbuf[16];
         format_dl_limit(backend_get_play_dl_limit_kbps(), lbuf, sizeof(lbuf));
@@ -2952,6 +2999,24 @@ static void build_settings(void)
     lv_obj_set_style_text_color(set_bri_lbl, lv_color_white(), 0);
     make_round_btn(br, "+", 32, COL_PANEL, COL_BORDER, font_md, set_bri_delta, (void *)(intptr_t)10);
 
+    lv_obj_t *sl = make_set_row(set_list, "自动熄屏", 54);
+    make_round_btn(sl, "-", 32, COL_PANEL, COL_BORDER, font_md, set_auto_sleep_delta, (void *)(intptr_t)(-1));
+    set_sleep_lbl = lv_label_create(sl);
+    lv_obj_set_width(set_sleep_lbl, 56);
+    lv_obj_set_style_text_align(set_sleep_lbl, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_font(set_sleep_lbl, font_sm, 0);
+    lv_obj_set_style_text_color(set_sleep_lbl, lv_color_white(), 0);
+    make_round_btn(sl, "+", 32, COL_PANEL, COL_BORDER, font_md, set_auto_sleep_delta, (void *)(intptr_t)1);
+
+    lv_obj_t *bc = make_set_row(set_list, "蓝牙编码", 54);
+    make_round_btn(bc, "-", 32, COL_PANEL, COL_BORDER, font_md, set_bt_codec_toggle, NULL);
+    set_bt_codec_lbl = lv_label_create(bc);
+    lv_obj_set_width(set_bt_codec_lbl, 56);
+    lv_obj_set_style_text_align(set_bt_codec_lbl, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_font(set_bt_codec_lbl, font_sm, 0);
+    lv_obj_set_style_text_color(set_bt_codec_lbl, COL_BT_BLUE, 0);
+    make_round_btn(bc, "+", 32, COL_PANEL, COL_BORDER, font_md, set_bt_codec_toggle, NULL);
+
     make_set_link(set_list, "关于", "v" APP_VERSION, 52, show_about);
 
     lv_obj_t *lim = make_set_row(set_list, "边播限速", 54);
@@ -3019,6 +3084,11 @@ void ui_poll(void)
             (dirty == feeds_list && cur == scr_feeds)) {
             list_vscroll_refresh(dirty);
         }
+    }
+
+    if (bt_restart_pending && !wireless_bt_stopping() && !wireless_bt_running()) {
+        bt_restart_pending = false;
+        wireless_start_bt();
     }
 
     uint32_t now = mono_ms();

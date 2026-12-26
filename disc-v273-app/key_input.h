@@ -4,6 +4,7 @@
 #include <stdbool.h>
 
 bool key_input_open(void);
+int key_input_get_fd(void);
 void key_input_close(void);
 void key_input_poll(void);
 

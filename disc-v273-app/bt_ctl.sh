@@ -95,7 +95,11 @@ bluetooth_start() {
     while [ "$attempt" -lt 24 ]; do
         if bt show > "$result_file" && grep -q '^Controller ' "$result_file"; then
             bt power on >&2 || fail "Cannot enable BT adapter"
-            bluealsa -S --device=hci0 --profile=a2dp-source --codec=sbc --initial-volume=100 </dev/null >&2 &
+            if [ "$bt_codec" = "aac" ]; then
+                bluealsa -S --device=hci0 --profile=a2dp-source --codec=aac --codec=sbc --aac-afterburner --initial-volume=100 --keep-alive=5 </dev/null >&2 &
+            else
+                bluealsa -S --device=hci0 --profile=a2dp-source --codec=sbc --initial-volume=100 --keep-alive=5 </dev/null >&2 &
+            fi
             audio_pid=$!
             return
         fi
@@ -130,6 +134,20 @@ save_last_bt() {
     emit NAME "$dev_name"
 }
 
+emit_active_codec() {
+    command -v bluealsa-cli >/dev/null 2>&1 || return 0
+    _info=$(
+        pcm_path=$(bluealsa-cli list-pcms 2>/dev/null | head -n 1)
+        if [ -n "$pcm_path" ]; then
+            sel=$(bluealsa-cli info "$pcm_path" 2>/dev/null | sed -n 's/^Selected codec:[[:space:]]*//p' | head -n 1 | tr -d '\r\n\t')
+            avail=$(bluealsa-cli info "$pcm_path" 2>/dev/null | sed -n 's/^Available codecs:[[:space:]]*//p' | head -n 1 | tr -d '\r\n\t')
+            [ -n "$sel" ] && printf 'codec=%s avail=%s\n' "$sel" "${avail:-?}"
+        fi
+    )
+    [ -n "$_info" ] && emit INFO "$_info (req=$bt_codec)"
+    return 0
+}
+
 bluetooth_connect() {
     if [ -n "$bt_link" ] && [ "$bt_link" != "$address" ]; then
         next_address=$address
@@ -146,6 +164,7 @@ bluetooth_connect() {
         save_last_bt
         emit LINK "$address"
         emit STATUS "已连接 ${dev_name:-$address}"
+        emit_active_codec
         return
     fi
 
@@ -156,6 +175,7 @@ bluetooth_connect() {
         save_last_bt
         emit LINK "$address"
         emit STATUS "已连接 ${dev_name:-$address}"
+        emit_active_codec
     else
         emit STATUS "连接失败，请确认耳机已开机且已在系统设置配对"
     fi
@@ -213,6 +233,7 @@ bluetooth_auto_connect() {
             save_last_bt
             emit LINK "$cand_mac"
             emit STATUS "已连接 ${dev_name:-$cand_mac}"
+            emit_active_codec
             emit DONE ""
             rm -f "$cand_file"
             return 0
@@ -249,6 +270,7 @@ result_file=$work_dir/results
 separator=$(printf '\t')
 
 bt_last_file=$1
+bt_codec=${2:-sbc}
 bluetooth_start
 emit READY ""
 emit_paired_devices

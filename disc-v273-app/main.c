@@ -18,6 +18,7 @@
 #include <libgen.h>
 #include <linux/fb.h>
 #include <linux/input.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -70,7 +71,8 @@ static void *audio_init_worker(void *arg)
     if (r != 0) {
         app_logf("main", "disc_hw_audio_open(48000) failed: %s", strerror(-r));
     } else {
-        (void)app_apply_volume(session, st->initial_volume);
+        unsigned int att = app_volume_to_attenuation(st->initial_volume);
+        (void)disc_hw_audio_set_attenuation(session, att, att);
         app_logf("main", "CS43131 DAC ready (48000 Hz, vol=%u)", st->initial_volume);
     }
     st->session = session;
@@ -196,8 +198,11 @@ static int run_app(const char *touch_path)
     screen_control_init();
 
     uint32_t prev = monotonic_ms();
+    uint64_t last_pm_check_ms = 0;
+    uint64_t last_sleep_check_ms = 0;
     while (!app_exiting() && fbdev_is_ready()) {
-        uint32_t now = monotonic_ms();
+        uint64_t now64 = monotonic_ms64();
+        uint32_t now = (uint32_t)now64;
         lv_tick_inc(now - prev);
         prev = now;
 
@@ -205,6 +210,10 @@ static int run_app(const char *touch_path)
             pthread_join(audio_st.thread, NULL);
             audio_starting = false;
             app.audio = audio_st.session;
+            if (app.audio) {
+                app_dac_mark_ready(APP_AUDIO_RATE);
+                player_notify_dac_ready();
+            }
             app.audio_ready = app.audio != NULL;
             app.audio_error = !app.audio_ready;
             ui_audio_ready_changed();
@@ -213,13 +222,64 @@ static int run_app(const char *touch_path)
         key_input_poll();
         wireless_poll();
         backend_poll_files();
-        status_bar_update();
-        ui_poll();
+        status_bar_check_battery_guard();
 
-        if (!screen_control_is_off())
+        if (now64 - last_pm_check_ms >= 1000ULL) {
+            last_pm_check_ms = now64;
+            player_snapshot_t snap;
+            player_get_snapshot(&snap);
+            const dl_status_t *dlst = backend_get_dl_status();
+            bool need_active_wifi = ((snap.state == PLAYER_PLAYING || snap.state == PLAYER_CONNECTING) &&
+                                     strcmp(snap.media_type, "radio") == 0) ||
+                                    (dlst && dlst->active > 0);
+            wireless_set_wifi_powersave(!need_active_wifi);
+        }
+
+        bool scr_off = screen_control_is_off();
+        if (!scr_off) {
+            status_bar_update();
+            ui_poll();
             lv_timer_handler();
 
-        usleep(5000);
+            if (now64 - last_sleep_check_ms >= 500ULL) {
+                last_sleep_check_ms = now64;
+                int sleep_sec = backend_get_auto_sleep_sec();
+                if (sleep_sec > 0) {
+                    player_snapshot_t snap;
+                    player_get_snapshot(&snap);
+                    if (snap.state == PLAYER_PLAYING &&
+                        lv_disp_get_inactive_time(NULL) >= (uint32_t)sleep_sec * 1000U) {
+                        screen_control_sleep();
+                        scr_off = screen_control_is_off();
+                        if (scr_off)
+                            app_logf("main", "Auto screen off after %ds inactivity while playing", sleep_sec);
+                    }
+                }
+            }
+        }
+
+        struct pollfd pfds[4];
+        int nfds = 0;
+        int kfd = key_input_get_fd();
+        if (kfd >= 0) {
+            pfds[nfds].fd = kfd;
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            ++nfds;
+        }
+        int wfds[2];
+        int nw = wireless_get_poll_fds(wfds, 2);
+        for (int i = 0; i < nw && nfds < 4; ++i) {
+            pfds[nfds].fd = wfds[i];
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            ++nfds;
+        }
+        int timeout_ms = scr_off ? 200 : 5;
+        if (nfds > 0)
+            (void)poll(pfds, (nfds_t)nfds, timeout_ms);
+        else
+            usleep((useconds_t)timeout_ms * 1000U);
     }
     result = fbdev_is_ready() ? 0 : -1;
 

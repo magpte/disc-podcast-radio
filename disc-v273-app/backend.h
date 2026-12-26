@@ -2,25 +2,37 @@
 #define DISC_PR_BACKEND_H
 
 #include <stdbool.h>
+#include <stddef.h>
 
-#define MAX_POD_FEEDS 16
-#define MAX_POD_EPS 200
-#define MAX_RADIO_CATS 8
+#define MAX_POD_FEEDS      16
+#define MAX_POD_EPS        200
+#define MAX_RADIO_CATS     8
 #define MAX_RADIO_STATIONS 48
-#define MAX_DOWNLOADS 64
-#define MAX_DL_TASKS 20
+#define MAX_DOWNLOADS      64
+#define MAX_DL_TASKS       20
 
 typedef struct {
     char title[160];
     char url[512];
+    int duration_sec;
     bool downloaded;
 } pod_ep_t;
 
 typedef struct {
+    char id[64];
     char title[64];
-    pod_ep_t eps[MAX_POD_EPS];
+    char url[512];
+    char etag[128];
+    char last_modified[128];
+    long long refreshed_at;
+    pod_ep_t *eps;
     unsigned int ep_count;
 } pod_feed_t;
+
+typedef struct {
+    pod_feed_t *feeds;
+    unsigned int count;
+} pod_feed_list_t;
 
 typedef struct {
     char name[96];
@@ -29,9 +41,14 @@ typedef struct {
 
 typedef struct {
     char name[48];
-    radio_station_t stations[MAX_RADIO_STATIONS];
+    radio_station_t *stations;
     unsigned int station_count;
 } radio_cat_t;
+
+typedef struct {
+    radio_cat_t *cats;
+    unsigned int count;
+} radio_cat_list_t;
 
 typedef struct {
     char title[128];
@@ -40,6 +57,11 @@ typedef struct {
     char path[256];
     char size[24];
 } offline_item_t;
+
+typedef struct {
+    offline_item_t *items;
+    unsigned int count;
+} offline_list_t;
 
 typedef struct {
     char status[20];
@@ -61,6 +83,10 @@ typedef struct {
     dl_task_t tasks[MAX_DL_TASKS];
     unsigned int task_count;
 } dl_status_t;
+
+void backend_free_feed_list(pod_feed_list_t *list);
+void backend_free_radio_cat_list(radio_cat_list_t *list);
+void backend_free_offline_list(offline_list_t *list);
 
 int backend_start(void);
 void backend_stop(void);
@@ -95,5 +121,9 @@ void backend_request_delete_download(const char *feed, const char *title, const 
 void backend_request_refresh(void);
 int backend_get_play_dl_limit_kbps(void);
 void backend_request_set_play_dl_limit_kbps(int kbps);
+int backend_get_auto_sleep_sec(void);
+void backend_request_set_auto_sleep_sec(int sec);
+void backend_get_bt_codec(char *out, size_t out_sz);
+void backend_request_set_bt_codec(const char *codec);
 
 #endif

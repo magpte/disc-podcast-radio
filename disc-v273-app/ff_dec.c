@@ -149,6 +149,7 @@ struct ff_dec {
     int stream_idx;
 
     int src_rate;
+    int dst_rate;
     int src_channels;
     int64_t src_layout;
     int src_fmt;
@@ -381,25 +382,32 @@ static int64_t ff_avio_seek(void *opaque, int64_t offset, int whence)
     return (int64_t)stream_io_tell(dec->io);
 }
 
-ff_dec_status_t ff_dec_open(ff_dec_t **out, const char *url, bool is_live,
-                            ff_dec_abort_fn abort_cb, void *abort_ctx,
-                            ff_dec_info_t *info)
+ff_dec_status_t ff_dec_open_io(ff_dec_t **out, stream_io_t *io, const char *hint_url,
+                               bool is_live, ff_dec_abort_fn abort_cb, void *abort_ctx,
+                               ff_dec_info_t *info)
 {
-    if (!out || !url || !url[0])
+    if (!out || !io) {
+        if (io) stream_io_close(io);
         return FFDEC_ERR_IO;
+    }
     *out = NULL;
     if (info)
         memset(info, 0, sizeof(*info));
 
-    if (!ff_dec_load_once())
+    if (!ff_dec_load_once()) {
+        stream_io_close(io);
         return FFDEC_UNAVAILABLE;
+    }
 
     uint64_t t0 = ff_mono_ms();
     ff_dec_t *dec = calloc(1, sizeof(*dec));
-    if (!dec)
+    if (!dec) {
+        stream_io_close(io);
         return FFDEC_ERR_IO;
+    }
 
     dec->is_live = is_live;
+    dec->dst_rate = FFDEC_DST_RATE;
     dec->abort_cb = abort_cb;
     dec->abort_ctx = abort_ctx;
     dec->stream_idx = -1;
@@ -407,53 +415,43 @@ ff_dec_status_t ff_dec_open(ff_dec_t **out, const char *url, bool is_live,
     dec->stage_cap = FFDEC_STAGE_FRAMES;
     dec->stage = malloc((size_t)dec->stage_cap * 2U * sizeof(int32_t));
     if (!dec->stage) {
+        stream_io_close(io);
         free(dec);
         return FFDEC_ERR_IO;
     }
+    const char *url = (hint_url && hint_url[0]) ? hint_url : "stream.mp3";
     snprintf(dec->url, sizeof(dec->url), "%s", url);
 
     dec->fmt_ctx = ff.avformat_alloc_context();
     if (!dec->fmt_ctx) {
+        stream_io_close(io);
         ff_dec_close(dec);
         return FFDEC_ERR_IO;
     }
     dec->fmt_ctx->interrupt_callback.callback = ff_interrupt_cb;
     dec->fmt_ctx->interrupt_callback.opaque = dec;
 
-    AVDictionary *opts = NULL;
-    bool use_custom = (url[0] == '/' || strncasecmp(url, "http://", 7) == 0);
-    if (use_custom) {
-        int sr = stream_io_open(&dec->io, url, is_live, abort_cb, abort_ctx);
-        if (sr != STREAM_OK) {
-            ff_dec_status_t st = (sr == STREAM_ABORTED) ? FFDEC_ABORTED : FFDEC_ERR_IO;
-            ff_dec_close(dec);
-            return st;
-        }
-        uint8_t *avio_buf = ff.av_malloc(FFDEC_AVIO_BUFSIZE);
-        if (!avio_buf) {
-            ff_dec_close(dec);
-            return FFDEC_ERR_IO;
-        }
-        bool can_seek = stream_io_is_seekable(dec->io);
-        dec->pb = ff.avio_alloc_context(avio_buf, FFDEC_AVIO_BUFSIZE, 0, dec,
-                                        ff_avio_read, NULL, can_seek ? ff_avio_seek : NULL);
-        if (!dec->pb) {
-            ff.av_freep(&avio_buf);
-            ff_dec_close(dec);
-            return FFDEC_ERR_IO;
-        }
-        dec->fmt_ctx->pb = dec->pb;
-        dec->fmt_ctx->flags |= AVFMT_FLAG_CUSTOM_IO;
-        dec->custom_avio = true;
-        dec->seekable = can_seek;
-        dec->total_bytes = stream_io_size(dec->io);
-    } else {
-        /* Direct https:// fallback without hardcoded reconnect=1 */
-        (void)ff.av_dict_set(&opts, "reconnect", "0", 0);
-        (void)ff.av_dict_set(&opts, "rw_timeout", "10000000", 0);
-        (void)ff.av_dict_set(&opts, "timeout", "5000000", 0);
+    dec->io = io;
+    uint8_t *avio_buf = ff.av_malloc(FFDEC_AVIO_BUFSIZE);
+    if (!avio_buf) {
+        ff_dec_close(dec);
+        return FFDEC_ERR_IO;
     }
+    bool can_seek = stream_io_is_seekable(dec->io);
+    dec->pb = ff.avio_alloc_context(avio_buf, FFDEC_AVIO_BUFSIZE, 0, dec,
+                                    ff_avio_read, NULL, can_seek ? ff_avio_seek : NULL);
+    if (!dec->pb) {
+        ff.av_freep(&avio_buf);
+        ff_dec_close(dec);
+        return FFDEC_ERR_IO;
+    }
+    dec->fmt_ctx->pb = dec->pb;
+    dec->fmt_ctx->flags |= AVFMT_FLAG_CUSTOM_IO;
+    dec->custom_avio = true;
+    dec->seekable = can_seek;
+    dec->total_bytes = stream_io_size(dec->io);
 
+    AVDictionary *opts = NULL;
     if (is_live) {
         (void)ff.av_dict_set(&opts, "probesize", "32768", 0);
         (void)ff.av_dict_set(&opts, "analyzeduration", "500000", 0);
@@ -465,7 +463,6 @@ ff_dec_status_t ff_dec_open(ff_dec_t **out, const char *url, bool is_live,
     int ar = ff.avformat_open_input(&dec->fmt_ctx, url, NULL, &opts);
     ff.av_dict_free(&opts);
     if (ar < 0) {
-        /* On failure, avformat_open_input frees fmt_ctx (NULL) but NOT custom pb */
         char ebuf[128];
         ff_err_str(ar, ebuf, sizeof(ebuf));
         ff_dec_status_t st = (ff_aborted(dec) || ar == AVERROR_EXIT) ? FFDEC_ABORTED : FFDEC_ERR_IO;
@@ -557,17 +554,16 @@ ff_dec_status_t ff_dec_open(ff_dec_t **out, const char *url, bool is_live,
         info->src_rate = dec->src_rate;
         info->src_channels = dec->src_channels;
         info->src_fmt = dec->src_fmt;
-        info->dst_rate = FFDEC_DST_RATE;
+        info->dst_rate = dec->dst_rate;
         info->duration_sec = dec->duration_sec;
         info->seekable = dec->seekable;
         info->custom_avio = dec->custom_avio;
         info->total_bytes = dec->total_bytes;
     }
 
-    app_logf("ffdec", "OPEN ok codec=%s src=%dHz/%dch/fmt=%d->%dHz dur=%ds seekable=%d avio=%s connect=%llums probe=%llums total=%llums url=%s",
-             dec->codec_name, dec->src_rate, dec->src_channels, dec->src_fmt, FFDEC_DST_RATE,
+    app_logf("ffdec", "OPEN ok codec=%s src=%dHz/%dch/fmt=%d->%dHz dur=%ds seekable=%d avio=stream_io connect=%llums probe=%llums total=%llums url=%s",
+             dec->codec_name, dec->src_rate, dec->src_channels, dec->src_fmt, dec->dst_rate,
              dec->duration_sec, dec->seekable ? 1 : 0,
-             dec->custom_avio ? "stream_io" : "ffmpeg",
              (unsigned long long)dec->open_connect_ms,
              (unsigned long long)dec->open_probe_ms,
              (unsigned long long)total_ms, dec->url);
@@ -576,9 +572,44 @@ ff_dec_status_t ff_dec_open(ff_dec_t **out, const char *url, bool is_live,
     return FFDEC_OK;
 }
 
+ff_dec_status_t ff_dec_open(ff_dec_t **out, const char *url, bool is_live,
+                            ff_dec_abort_fn abort_cb, void *abort_ctx,
+                            ff_dec_info_t *info)
+{
+    if (!out || !url || !url[0])
+        return FFDEC_ERR_IO;
+    *out = NULL;
+    if (info)
+        memset(info, 0, sizeof(*info));
+
+    if (!ff_dec_load_once())
+        return FFDEC_UNAVAILABLE;
+
+    stream_io_t *io = NULL;
+    int sr = stream_io_open(&io, url, is_live, abort_cb, abort_ctx);
+    if (sr != STREAM_OK)
+        return (sr == STREAM_ABORTED) ? FFDEC_ABORTED : FFDEC_ERR_IO;
+
+    return ff_dec_open_io(out, io, url, is_live, abort_cb, abort_ctx, info);
+}
+
+void ff_dec_set_output_rate(ff_dec_t *dec, int dst_rate)
+{
+    if (!dec || dst_rate < 8000 || dst_rate > 384000)
+        return;
+    if (dec->dst_rate == dst_rate)
+        return;
+    dec->dst_rate = dst_rate;
+    if (dec->swr)
+        ff.swr_free(&dec->swr);
+    dec->stage_pos = 0;
+    dec->stage_len = 0;
+}
+
 static bool ensure_swr(ff_dec_t *dec, int sr, int ch, int64_t layout, int fmt)
 {
-    if (sr <= 0) sr = dec->dec_ctx->sample_rate > 0 ? dec->dec_ctx->sample_rate : FFDEC_DST_RATE;
+    int dst_rate = (dec->dst_rate >= 8000) ? dec->dst_rate : FFDEC_DST_RATE;
+    if (sr <= 0) sr = dec->dec_ctx->sample_rate > 0 ? dec->dec_ctx->sample_rate : dst_rate;
     if (ch <= 0) ch = dec->dec_ctx->channels > 0 ? dec->dec_ctx->channels : 2;
     if (layout <= 0) layout = ff.av_get_default_channel_layout(ch);
     if (fmt < 0) fmt = dec->dec_ctx->sample_fmt;
@@ -591,12 +622,12 @@ static bool ensure_swr(ff_dec_t *dec, int sr, int ch, int64_t layout, int fmt)
         ff.swr_free(&dec->swr);
 
     dec->swr = ff.swr_alloc_set_opts(NULL,
-                                     AV_CH_LAYOUT_STEREO, AV_SAMPLE_FMT_S32, FFDEC_DST_RATE,
+                                     AV_CH_LAYOUT_STEREO, AV_SAMPLE_FMT_S32, dst_rate,
                                      layout, (enum AVSampleFormat)fmt, sr,
                                      0, NULL);
     if (!dec->swr || ff.swr_init(dec->swr) < 0) {
-        app_logf("ffdec", "swr_init failed for %dHz/%dch/layout=%lld/fmt=%d",
-                 sr, ch, (long long)layout, fmt);
+        app_logf("ffdec", "swr_init failed for %dHz/%dch/layout=%lld/fmt=%d -> %dHz",
+                 sr, ch, (long long)layout, fmt, dst_rate);
         if (dec->swr)
             ff.swr_free(&dec->swr);
         return false;
@@ -606,8 +637,8 @@ static bool ensure_swr(ff_dec_t *dec, int sr, int ch, int64_t layout, int fmt)
     dec->src_channels = ch;
     dec->src_layout = layout;
     dec->src_fmt = fmt;
-    app_logf("ffdec", "Swr configured: %dHz/%dch/fmt=%d -> %dHz/2ch/S32",
-             sr, ch, fmt, FFDEC_DST_RATE);
+    app_logf("ffdec", "Swr configured: %dHz/%dch/fmt=%d -> %dHz/2ch/S32 (%s)",
+             sr, ch, fmt, dst_rate, (sr == dst_rate) ? "passthrough" : "resample");
     return true;
 }
 
@@ -707,7 +738,7 @@ ff_dec_status_t ff_dec_read(ff_dec_t *dec, int32_t *pcm_out,
         if (rr == AVERROR_EOF) {
             if (dec->swr && !dec->swr_flushed) {
                 dec->swr_flushed = true;
-                int64_t delay = ff.swr_get_delay(dec->swr, FFDEC_DST_RATE);
+                int64_t delay = ff.swr_get_delay(dec->swr, dec->dst_rate > 0 ? dec->dst_rate : FFDEC_DST_RATE);
                 if (delay > 0) {
                     dec->stage_pos = 0;
                     dec->stage_len = 0;

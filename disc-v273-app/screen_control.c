@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "disc_hw.h"
+#include "lvgl/lvgl.h"
 
 #define SCREEN_DEFAULT_BRIGHTNESS 60
 
@@ -26,8 +27,11 @@ bool screen_control_is_off(void)
     return screen_off;
 }
 
-static void screen_sleep(void)
+void screen_control_sleep(void)
 {
+    if (screen_off)
+        return;
+
     unsigned int percent;
     if (disc_hw_backlight_get(&percent) == 0 && percent > 0)
         wake_brightness = percent;
@@ -58,6 +62,7 @@ void screen_control_wake(void)
         return;
     }
     screen_off = false;
+    lv_disp_trig_activity(NULL);
 
     int touch_result = disc_hw_touch_set_awake(1);
     if (touch_result != 0)
@@ -69,5 +74,5 @@ void screen_control_toggle(void)
     if (screen_off)
         screen_control_wake();
     else
-        screen_sleep();
+        screen_control_sleep();
 }

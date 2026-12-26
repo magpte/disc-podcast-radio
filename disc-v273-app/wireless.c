@@ -2,6 +2,7 @@
 
 #include "app.h"
 #include "audio_out.h"
+#include "backend.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -36,13 +37,14 @@ static uint32_t wl_mono_ms(void)
 static wireless_proc_t wifi_proc = {.is_bt = false, .pid = -1, .fd = -1};
 static wireless_proc_t bt_proc = {.is_bt = true, .pid = -1, .fd = -1};
 static wireless_event_cb_t event_cb;
+static int g_wifi_pm_state = -1;
 
 void wireless_set_callback(wireless_event_cb_t cb)
 {
     event_cb = cb;
 }
 
-static int start_proc(wireless_proc_t *p, const char *script_name, const char *arg1)
+static int start_proc(wireless_proc_t *p, const char *script_name, const char *arg1, const char *arg2)
 {
     if (p->pid > 0)
         return 0;
@@ -82,7 +84,9 @@ static int start_proc(wireless_proc_t *p, const char *script_name, const char *a
             max_fd = 1024;
         for (int fd = 3; fd < (int)max_fd; ++fd)
             close(fd);
-        if (arg1)
+        if (arg1 && arg2)
+            execl("/bin/sh", "sh", script, arg1, arg2, (char *)NULL);
+        else if (arg1)
             execl("/bin/sh", "sh", script, arg1, (char *)NULL);
         else
             execl("/bin/sh", "sh", script, (char *)NULL);
@@ -176,11 +180,14 @@ static void handle_line(wireless_proc_t *p, char *line)
             app_set_wifi_state(true, conn, ip, rest, NULL);
         } else if (strcmp(tag, "LINK") == 0) {
             if (rest[0] == '\0') {
+                g_wifi_pm_state = -1;
                 app_set_wifi_state(ready, false, "", "", "");
                 app_logf("wireless", "Wi-Fi LINK down");
             } else {
                 app_set_wifi_state(ready, true, ip, ssid, rest);
             }
+        } else if (strcmp(tag, "INFO") == 0) {
+            app_logf("wireless", "Wi-Fi %s", rest);
         } else if (strcmp(tag, "ERROR") == 0 || strcmp(tag, "WARN") == 0) {
             app_logf("wireless", "Wi-Fi %s: %s", tag, rest);
         }
@@ -205,6 +212,8 @@ static void handle_line(wireless_proc_t *p, char *line)
                 audio_out_set_bluetooth(rest);
                 app_logf("wireless", "BT LINK connected=%s", rest);
             }
+        } else if (strcmp(tag, "INFO") == 0) {
+            app_logf("wireless", "BT %s", rest);
         } else if (strcmp(tag, "ERROR") == 0 || strcmp(tag, "WARN") == 0) {
             app_logf("wireless", "BT %s: %s", tag, rest);
         }
@@ -283,24 +292,55 @@ int wireless_start_wifi(void)
 {
     char saved_arg[PATH_MAX];
     snprintf(saved_arg, sizeof(saved_arg), "%s/wifi_saved.conf", app.data_dir);
-    return start_proc(&wifi_proc, "wifi_ctl.sh", saved_arg);
+    g_wifi_pm_state = -1;
+    return start_proc(&wifi_proc, "wifi_ctl.sh", saved_arg, NULL);
 }
 
 void wireless_stop_wifi(void)
 {
     stop_proc(&wifi_proc, 2500);
+    g_wifi_pm_state = -1;
     app_set_wifi_state(false, false, "", "", "");
 }
 
 bool wireless_wifi_running(void) { return wifi_proc.pid > 0; }
 bool wireless_send_wifi(const char *line) { return send_line(&wifi_proc, line); }
 
+void wireless_set_wifi_powersave(bool enable)
+{
+    bool conn = false;
+    app_get_wifi_state(NULL, &conn, NULL, 0, NULL, 0);
+    if (!conn || wifi_proc.fd < 0)
+        return;
+    int target = enable ? 2 : 0;
+    if (g_wifi_pm_state == target)
+        return;
+    const char *cmd = enable ? "pm\t2\n" : "pm\t0\n";
+    if (send_line(&wifi_proc, cmd))
+        g_wifi_pm_state = target;
+}
+
+int wireless_get_poll_fds(int *fds, int max_fds)
+{
+    int n = 0;
+    if (!fds || max_fds <= 0)
+        return 0;
+    if (wifi_proc.fd >= 0 && n < max_fds)
+        fds[n++] = wifi_proc.fd;
+    if (bt_proc.fd >= 0 && n < max_fds)
+        fds[n++] = bt_proc.fd;
+    return n;
+}
+
 int wireless_start_bt(void)
 {
     char bt_last_arg[PATH_MAX];
     snprintf(bt_last_arg, sizeof(bt_last_arg), "%s/bt_last.conf", app.data_dir);
+    char codec[16];
+    backend_get_bt_codec(codec, sizeof(codec));
+    app_logf("wireless", "Starting BT helper (codec=%s)", codec);
     app_set_bt_state(true, false, false, "", "");
-    return start_proc(&bt_proc, "bt_ctl.sh", bt_last_arg);
+    return start_proc(&bt_proc, "bt_ctl.sh", bt_last_arg, codec);
 }
 
 void wireless_stop_bt(void)

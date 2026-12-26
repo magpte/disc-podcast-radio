@@ -1,10 +1,12 @@
 #include "stream_io.h"
+#include "util.h"
 
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 static uint64_t now_ms(void)
 {
@@ -35,18 +37,49 @@ static void assert_read_all(stream_io_t *io, const char *expected)
         total += got;
         if (rc == STREAM_EOF)
             break;
-        assert(rc == STREAM_OK);
+        if (rc != STREAM_OK) {
+            fprintf(stderr, "assert_read_all got rc=%d at total=%zu\n", rc, total);
+            abort();
+        }
     }
     assert(total == want);
     assert(memcmp(buf, expected, want) == 0);
     free(buf);
 }
 
+typedef struct {
+    const char *data;
+    size_t len;
+    size_t pos;
+    bool closed;
+} custom_mem_t;
+
+static int mem_read(void *ctx, uint8_t *buf, size_t len, size_t *got)
+{
+    custom_mem_t *m = ctx;
+    if (m->pos >= m->len)
+        return STREAM_EOF;
+    size_t rem = m->len - m->pos;
+    size_t n = rem < len ? rem : len;
+    memcpy(buf, m->data + m->pos, n);
+    m->pos += n;
+    *got = n;
+    return STREAM_OK;
+}
+
+static void mem_close(void *ctx)
+{
+    custom_mem_t *m = ctx;
+    m->closed = true;
+}
+
 int main(int argc, char **argv)
 {
-    assert(argc == 3);
+    setvbuf(stdout, NULL, _IONBF, 0);
+    assert(argc == 4);
     const char *local_path = argv[1];
     const char *base_url = argv[2];
+    const char *https_url = argv[3];
     const char *payload = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!@#$%^&*()_+-=[]{}";
     size_t plen = strlen(payload);
 
@@ -73,7 +106,7 @@ int main(int argc, char **argv)
         printf("PASS: local file\n");
     }
 
-    /* 2. HTTP Range seekable (simulating M4A tail-moov & resume seek) */
+    /* 2. HTTP Range seekable */
     {
         char url[256];
         snprintf(url, sizeof(url), "%s/range", base_url);
@@ -95,7 +128,7 @@ int main(int argc, char **argv)
         printf("PASS: http range seek + EOF seek\n");
     }
 
-    /* 3. HTTP Accept-Ranges: none must be non-seekable */
+    /* 3. HTTP Accept-Ranges: none */
     {
         char url[256];
         snprintf(url, sizeof(url), "%s/noranges", base_url);
@@ -133,7 +166,7 @@ int main(int argc, char **argv)
         printf("PASS: http 302 redirect\n");
     }
 
-    /* 6. Stalled TCP abort in <200ms (abort triggered after 60ms) */
+    /* 6. Stalled TCP abort in <250ms */
     {
         char url[256];
         snprintf(url, sizeof(url), "%s/stall", base_url);
@@ -142,13 +175,11 @@ int main(int argc, char **argv)
         stream_io_t *io = NULL;
         int rc = stream_io_open(&io, url, true, timed_abort, &actx);
         uint64_t dt = now_ms() - t0;
-        assert(rc == STREAM_ABORTED);
-        assert(io == NULL);
-        assert(dt < 250);
+        assert(rc == STREAM_ABORTED && io == NULL && dt < 250);
         printf("PASS: stalled TCP abort in %llums\n", (unsigned long long)dt);
     }
 
-    /* 7. Mid-stream stalled read abort in <200ms */
+    /* 7. Mid-stream stalled read abort in <250ms */
     {
         char url[256];
         snprintf(url, sizeof(url), "%s/midstall", base_url);
@@ -163,10 +194,95 @@ int main(int argc, char **argv)
         actx.abort_after_ms = t0 + 60;
         int rc = stream_io_read(io, tmp, sizeof(tmp), &got);
         uint64_t dt = now_ms() - t0;
-        assert(rc == STREAM_ABORTED);
-        assert(dt < 250);
+        assert(rc == STREAM_ABORTED && dt < 250);
         stream_io_close(io);
         printf("PASS: mid-stream stalled read abort in %llums\n", (unsigned long long)dt);
+    }
+
+    /* 8. HTTPS self-signed cert fallback + Range + non-blocking mid-stream abort */
+    {
+        tls_host_cache_clear();
+        char url[256];
+        snprintf(url, sizeof(url), "%s/range", https_url);
+        stream_io_t *io = NULL;
+        assert(stream_io_open(&io, url, false, NULL, NULL) == STREAM_OK);
+        assert(stream_io_is_seekable(io));
+        stream_io_stats_t st;
+        stream_io_get_stats(io, &st);
+        assert(st.is_https);
+        assert_read_all(io, payload);
+        stream_io_close(io);
+
+        snprintf(url, sizeof(url), "%s/midstall", https_url);
+        abort_ctx_t actx = {.abort_after_ms = now_ms() + 10000};
+        assert(stream_io_open(&io, url, true, timed_abort, &actx) == STREAM_OK);
+        uint8_t tmp[10];
+        size_t got = 0;
+        assert(stream_io_read_exact(io, tmp, 5, &got) == STREAM_OK && memcmp(tmp, "HELLO", 5) == 0);
+        uint64_t t0 = now_ms();
+        actx.abort_after_ms = t0 + 60;
+        assert(stream_io_read(io, tmp, sizeof(tmp), &got) == STREAM_ABORTED);
+        assert(now_ms() - t0 < 250);
+        stream_io_close(io);
+        printf("PASS: HTTPS self-signed fallback + abort\n");
+    }
+
+    /* 9. stream_io_open_at + MP3 sync skip */
+    {
+        char url[256];
+        snprintf(url, sizeof(url), "%s/noisy.mp3", base_url);
+        stream_io_t *io = NULL;
+        assert(stream_io_open_at(&io, url, false, 10, true, NULL, NULL) == STREAM_OK);
+        assert(!stream_io_is_seekable(io));
+        uint8_t hdr[4];
+        size_t got = 0;
+        assert(stream_io_read_exact(io, hdr, 4, &got) == STREAM_OK);
+        assert(hdr[0] == 0xFF && hdr[1] == 0xFB && hdr[2] == 0x90);
+        stream_io_close(io);
+        printf("PASS: stream_io_open_at + MP3 sync skip\n");
+    }
+
+    /* 10. stream_io_open_custom */
+    {
+        custom_mem_t mem = {.data = payload, .len = plen, .pos = 0, .closed = false};
+        stream_io_t *io = NULL;
+        assert(stream_io_open_custom(&io, mem_read, mem_close, &mem, "audio/mpeg", true, NULL, NULL) == STREAM_OK);
+        assert(!stream_io_is_seekable(io));
+        assert_read_all(io, payload);
+        stream_io_close(io);
+        assert(mem.closed);
+        printf("PASS: stream_io_open_custom\n");
+    }
+
+    /* 11. Local stream_io_open_at + MP3 sync skip */
+    {
+        char tmp_mp3[512];
+        snprintf(tmp_mp3, sizeof(tmp_mp3), "%s.mp3", local_path);
+        uint8_t sample[10 + 3 * 417];
+        memset(sample, 0x12, 10);
+        for (size_t i = 0; i < 3; ++i) {
+            uint8_t *f = sample + 10 + i * 417;
+            memset(f, 0, 417);
+            f[0] = 0xFF;
+            f[1] = 0xFB;
+            f[2] = 0x90;
+            f[3] = 0x00;
+        }
+        FILE *fp = fopen(tmp_mp3, "wb");
+        assert(fp);
+        assert(fwrite(sample, 1, sizeof(sample), fp) == sizeof(sample));
+        fclose(fp);
+
+        stream_io_t *io = NULL;
+        assert(stream_io_open_at(&io, tmp_mp3, false, 4, true, NULL, NULL) == STREAM_OK);
+        assert(!stream_io_is_seekable(io));
+        uint8_t hdr[4];
+        size_t got = 0;
+        assert(stream_io_read_exact(io, hdr, 4, &got) == STREAM_OK && got == 4);
+        assert(hdr[0] == 0xFF && hdr[1] == 0xFB && hdr[2] == 0x90);
+        stream_io_close(io);
+        unlink(tmp_mp3);
+        printf("PASS: local stream_io_open_at + MP3 sync skip\n");
     }
 
     printf("ALL stream_io tests PASSED!\n");

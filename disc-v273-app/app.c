@@ -46,13 +46,14 @@ typedef struct {
 app_state app = {
     .audio_enabled = true,
     .volume = APP_VOLUME_DEFAULT,
-    .backend_pid = -1,
 };
 
 static volatile sig_atomic_t exit_requested;
 static pthread_mutex_t state_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t dac_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t log_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool dac_powered;
+static unsigned int dac_cur_rate = APP_AUDIO_RATE;
 static atomic_uint active_vol = APP_VOLUME_DEFAULT;
 static atomic_bool active_vol_is_bt = false;
 static unsigned int local_vol = APP_VOLUME_DEFAULT;
@@ -453,9 +454,117 @@ int app_apply_volume(disc_hw_audio *session, unsigned int vol)
     if (!session)
         return -1;
     pthread_mutex_lock(&dac_lock);
+    if (!dac_powered) {
+        pthread_mutex_unlock(&dac_lock);
+        return 0;
+    }
     int ret = app_apply_volume_nolock(session, vol);
     pthread_mutex_unlock(&dac_lock);
     return ret;
+}
+
+void app_dac_mark_ready(unsigned int initial_rate)
+{
+    pthread_mutex_lock(&dac_lock);
+    dac_powered = (app.audio != NULL);
+    dac_cur_rate = initial_rate ? initial_rate : APP_AUDIO_RATE;
+    pthread_mutex_unlock(&dac_lock);
+    if (app.audio && app_volume_is_bluetooth())
+        (void)app_dac_set_power(false);
+}
+
+bool app_dac_is_powered(void)
+{
+    pthread_mutex_lock(&dac_lock);
+    bool p = dac_powered;
+    pthread_mutex_unlock(&dac_lock);
+    return p;
+}
+
+int app_dac_set_power(bool powered)
+{
+    unsigned int lv = APP_VOLUME_DEFAULT;
+    if (powered) {
+        pthread_mutex_lock(&state_lock);
+        lv = local_vol;
+        pthread_mutex_unlock(&state_lock);
+    }
+
+    bool changed = false;
+    unsigned int rate_log = APP_AUDIO_RATE;
+    int r = 0;
+
+    pthread_mutex_lock(&dac_lock);
+    if (!app.audio || dac_powered == powered) {
+        pthread_mutex_unlock(&dac_lock);
+        return 0;
+    }
+    if (!powered) {
+        (void)disc_hw_audio_set_mute(app.audio, 1);
+        r = disc_hw_audio_set_power(app.audio, 0);
+        if (r == 0) {
+            dac_powered = false;
+            changed = true;
+        }
+    } else {
+        r = disc_hw_audio_set_power(app.audio, 1);
+        if (r == 0) {
+            dac_powered = true;
+            (void)disc_hw_audio_set_mute(app.audio, 1);
+            (void)app_apply_volume_nolock(app.audio, lv);
+            if (dac_cur_rate != APP_AUDIO_RATE)
+                (void)disc_hw_audio_set_rate(app.audio, dac_cur_rate);
+            rate_log = dac_cur_rate;
+            changed = true;
+        }
+    }
+    pthread_mutex_unlock(&dac_lock);
+
+    if (changed) {
+        if (!powered)
+            app_logf("app", "CS43131 DAC -> low-power");
+        else
+            app_logf("app", "CS43131 DAC -> active (vol=%u, rate=%uHz)", lv, rate_log);
+    }
+    return r;
+}
+
+int app_dac_set_rate(unsigned int rate_hz)
+{
+    if (rate_hz == 0)
+        return -1;
+    bool changed = false;
+    int r = 0;
+    pthread_mutex_lock(&dac_lock);
+    if (!app.audio || !dac_powered) {
+        pthread_mutex_unlock(&dac_lock);
+        return -1;
+    }
+    if (dac_cur_rate == rate_hz) {
+        pthread_mutex_unlock(&dac_lock);
+        return 0;
+    }
+    r = disc_hw_audio_set_rate(app.audio, rate_hz);
+    if (r == 0) {
+        dac_cur_rate = rate_hz;
+        changed = true;
+    }
+    pthread_mutex_unlock(&dac_lock);
+    if (changed)
+        app_logf("app", "CS43131 DAC rate -> %u Hz", rate_hz);
+    return r;
+}
+
+int app_dac_set_mute(bool muted)
+{
+    pthread_mutex_lock(&dac_lock);
+    if (!app.audio || !dac_powered) {
+        pthread_mutex_unlock(&dac_lock);
+        return 0;
+    }
+    int r = disc_hw_audio_set_mute(app.audio, muted ? 1 : 0);
+    pthread_mutex_unlock(&dac_lock);
+    return r;
 }
 
 void app_on_audio_route_changed(bool bt_active, const char *bt_mac)
@@ -482,6 +591,10 @@ void app_on_audio_route_changed(bool bt_active, const char *bt_mac)
         lv = local_vol;
         dac = app.audio;
     } else {
+        if (!atomic_load(&active_vol_is_bt)) {
+            pthread_mutex_unlock(&state_lock);
+            return;
+        }
         if (bt_vol_mac[0]) {
             upsert_bt_vol_locked(bt_vol_mac, bt_vol);
             bt_default_vol = bt_vol;
@@ -504,21 +617,16 @@ void app_on_audio_route_changed(bool bt_active, const char *bt_mac)
     pthread_mutex_unlock(&state_lock);
 
     if (bt_active) {
-        if (dac) {
-            pthread_mutex_lock(&dac_lock);
-            (void)disc_hw_audio_set_mute(dac, 1);
-            pthread_mutex_unlock(&dac_lock);
-        }
+        if (dac)
+            (void)app_dac_set_power(false);
         app_logf("app", "Route -> BT (%s), volume=%u/%u (wired=%u)",
                  mac_copy[0] ? mac_copy : "unknown", bv, APP_VOLUME_MAX, lv);
     } else {
         if (bdirty)
             save_bt_volumes_snapshot(bdef, bsnap, bcount);
-        if (dac) {
-            pthread_mutex_lock(&dac_lock);
-            (void)disc_hw_audio_set_mute(dac, 1);
-            (void)app_apply_volume_nolock(dac, lv);
-            pthread_mutex_unlock(&dac_lock);
+        if (dac && app_dac_is_powered()) {
+            (void)app_dac_set_mute(true);
+            (void)app_apply_volume(dac, lv);
         }
         app_logf("app", "Route -> Wired, volume=%u/%u (bt=%u)",
                  lv, APP_VOLUME_MAX, bv);

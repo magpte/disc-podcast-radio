@@ -23,7 +23,7 @@
 #define BT_WRITE_RETRIES 10
 #define BT_WRITE_DELAY_US 20000
 #define BT_WRITE_WAIT_MS 50
-#define BT_WRITE_STALL_TIMEOUT_MS 2000ULL
+#define BT_WRITE_STALL_TIMEOUT_MS 3000ULL
 #define BT_RAMP_FRAMES 384U
 #define BT_SCALE_CHUNK 512U
 
@@ -51,6 +51,13 @@ typedef struct {
     int (*pcm_drain)(void *pcm);
     int (*pcm_drop)(void *pcm);
     int (*pcm_close)(void *pcm);
+    int (*hw_params_malloc)(void **ptr);
+    void (*hw_params_free)(void *obj);
+    int (*hw_params_any)(void *pcm, void *params);
+    int (*hw_params_set_rate_resample)(void *pcm, void *params, unsigned int val);
+    int (*hw_params_get_rate_min)(const void *params, unsigned int *val, int *dir);
+    int (*hw_params_get_rate_max)(const void *params, unsigned int *val, int *dir);
+    int (*hw_params_test_rate)(void *pcm, void *params, unsigned int val, int dir);
 } alsa_api;
 
 enum {
@@ -109,6 +116,13 @@ static bool load_alsa(void)
     alsa.pcm_drain = dlsym(library, "snd_pcm_drain");
     alsa.pcm_drop = dlsym(library, "snd_pcm_drop");
     alsa.pcm_close = dlsym(library, "snd_pcm_close");
+    alsa.hw_params_malloc = dlsym(library, "snd_pcm_hw_params_malloc");
+    alsa.hw_params_free = dlsym(library, "snd_pcm_hw_params_free");
+    alsa.hw_params_any = dlsym(library, "snd_pcm_hw_params_any");
+    alsa.hw_params_set_rate_resample = dlsym(library, "snd_pcm_hw_params_set_rate_resample");
+    alsa.hw_params_get_rate_min = dlsym(library, "snd_pcm_hw_params_get_rate_min");
+    alsa.hw_params_get_rate_max = dlsym(library, "snd_pcm_hw_params_get_rate_max");
+    alsa.hw_params_test_rate = dlsym(library, "snd_pcm_hw_params_test_rate");
     if (!alsa.pcm_open || !alsa.pcm_set_params || !alsa.pcm_writei ||
         !alsa.pcm_prepare || !alsa.pcm_start || !alsa.pcm_drain || !alsa.pcm_drop || !alsa.pcm_close) {
         app_logf("audio_out", "libasound missing PCM symbols");
@@ -122,13 +136,37 @@ static bool load_alsa(void)
     return true;
 }
 
-static void *open_bluetooth(const char *address, unsigned int rate, unsigned int expected_version,
+unsigned int audio_out_supported_wired_rate(unsigned int src_rate)
+{
+    switch (src_rate) {
+    case 44100:
+    case 48000:
+    case 88200:
+    case 96000:
+    case 176400:
+    case 192000:
+        return src_rate;
+    case 11025:
+    case 22050:
+        return 44100;
+    default:
+        return APP_AUDIO_RATE;
+    }
+}
+
+static void *open_bluetooth(const char *address, unsigned int preferred_rate,
+                            unsigned int *actual_rate_out, unsigned int expected_version,
                             audio_out_abort_fn abort_cb, void *abort_ctx)
 {
     char name[96];
     snprintf(name, sizeof(name), "bluealsa:SRV=org.bluealsa,DEV=%s,PROFILE=a2dp", address);
     if (!load_alsa())
         return NULL;
+
+    bool has_hw_probe = alsa.hw_params_malloc && alsa.hw_params_free &&
+                        alsa.hw_params_any && alsa.hw_params_set_rate_resample &&
+                        alsa.hw_params_get_rate_min && alsa.hw_params_get_rate_max &&
+                        alsa.hw_params_test_rate;
 
     int result = -EINVAL;
     for (unsigned int attempt = 0; attempt < BT_OPEN_ATTEMPTS; ++attempt) {
@@ -137,13 +175,52 @@ static void *open_bluetooth(const char *address, unsigned int rate, unsigned int
         void *pcm = NULL;
         result = alsa.pcm_open(&pcm, name, ALSA_STREAM_PLAYBACK, ALSA_OPEN_NONBLOCK);
         if (result == 0) {
+            unsigned int chosen_rate = APP_AUDIO_RATE;
+            unsigned int rmin = 0, rmax = 0;
+            bool probed = false;
+            bool native_pass = false;
+
+            if (has_hw_probe) {
+                void *hw = NULL;
+                if (alsa.hw_params_malloc(&hw) == 0 && hw) {
+                    if (alsa.hw_params_any(pcm, hw) == 0) {
+                        (void)alsa.hw_params_set_rate_resample(pcm, hw, 0);
+                        int dir = 0;
+                        (void)alsa.hw_params_get_rate_min(hw, &rmin, &dir);
+                        dir = 0;
+                        (void)alsa.hw_params_get_rate_max(hw, &rmax, &dir);
+                        if (preferred_rate >= 8000 &&
+                            alsa.hw_params_test_rate(pcm, hw, preferred_rate, 0) == 0) {
+                            chosen_rate = preferred_rate;
+                            probed = true;
+                            native_pass = true;
+                        } else if (rmin >= 8000 && rmin <= 192000) {
+                            chosen_rate = rmin;
+                            probed = true;
+                            native_pass = false;
+                        }
+                    }
+                    alsa.hw_params_free(hw);
+                }
+            }
+
             result = alsa.pcm_set_params(pcm, ALSA_FORMAT_S32_LE, ALSA_ACCESS_RW_INTERLEAVED,
-                                         CHANNELS, rate, 1, BT_LATENCY_US);
+                                         CHANNELS, chosen_rate, probed ? 0 : 1, BT_LATENCY_US);
+            if (result != 0 && probed) {
+                chosen_rate = APP_AUDIO_RATE;
+                native_pass = false;
+                result = alsa.pcm_set_params(pcm, ALSA_FORMAT_S32_LE, ALSA_ACCESS_RW_INTERLEAVED,
+                                             CHANNELS, chosen_rate, 1, BT_LATENCY_US);
+            }
             if (result == 0) {
-                app_logf("audio_out", "Output: Bluetooth %s (nonblock)", address);
+                if (actual_rate_out)
+                    *actual_rate_out = chosen_rate;
+                app_logf("audio_out", "Output: Bluetooth %s (nonblock, rate=%uHz, hw=%u..%uHz, src=%uHz, %s)",
+                         address, chosen_rate, rmin, rmax, preferred_rate,
+                         native_pass ? "passthrough" : "resample");
                 return pcm;
             }
-            app_logf("audio_out", "Configure BT PCM %u Hz: %s", rate, strerror(-result));
+            app_logf("audio_out", "Configure BT PCM %u Hz: %s", chosen_rate, strerror(-result));
             alsa.pcm_close(pcm);
             return NULL;
         }
@@ -153,7 +230,7 @@ static void *open_bluetooth(const char *address, unsigned int rate, unsigned int
             usleep(BT_OPEN_DELAY_US / 4);
         }
     }
-    app_logf("audio_out", "Open BT PCM %u Hz failed: %s", rate, strerror(-result));
+    app_logf("audio_out", "Open BT PCM %u Hz failed: %s", preferred_rate, strerror(-result));
     return NULL;
 }
 
@@ -398,6 +475,10 @@ void audio_out_set_bluetooth(const char *address)
     if (!address)
         address = "";
     pthread_mutex_lock(&route_lock);
+    if (strcmp(route_address, address) == 0) {
+        pthread_mutex_unlock(&route_lock);
+        return;
+    }
     snprintf(route_address, sizeof(route_address), "%s", address);
     ++route_version;
     unsigned int ver = route_version;
@@ -427,12 +508,13 @@ void audio_out_set_local(unsigned int card, unsigned int device)
     local_device = device;
 }
 
-audio_out *audio_out_open_ex(unsigned int rate, audio_out_abort_fn abort_cb, void *abort_ctx)
+audio_out *audio_out_open_ex(unsigned int preferred_rate, audio_out_abort_fn abort_cb, void *abort_ctx)
 {
     audio_out *out = calloc(1, sizeof(*out));
     if (!out)
         return NULL;
-    out->rate = rate;
+    if (preferred_rate == 0)
+        preferred_rate = APP_AUDIO_RATE;
 
     char address[sizeof(route_address)];
     pthread_mutex_lock(&route_lock);
@@ -441,8 +523,10 @@ audio_out *audio_out_open_ex(unsigned int rate, audio_out_abort_fn abort_cb, voi
     pthread_mutex_unlock(&route_lock);
 
     if (address[0]) {
-        out->remote = open_bluetooth(address, rate, out->version, abort_cb, abort_ctx);
+        unsigned int actual_rate = APP_AUDIO_RATE;
+        out->remote = open_bluetooth(address, preferred_rate, &actual_rate, out->version, abort_cb, abort_ctx);
         if (out->remote) {
+            out->rate = actual_rate;
             out->bluetooth = true;
             return out;
         }
@@ -451,11 +535,24 @@ audio_out *audio_out_open_ex(unsigned int rate, audio_out_abort_fn abort_cb, voi
             return NULL;
         }
     }
-    out->local = open_local(rate);
+
+    unsigned int wired_rate = audio_out_supported_wired_rate(preferred_rate);
+    (void)app_dac_set_power(true);
+    if (app_dac_set_rate(wired_rate) != 0 && wired_rate != APP_AUDIO_RATE) {
+        wired_rate = APP_AUDIO_RATE;
+        (void)app_dac_set_rate(wired_rate);
+    }
+    out->local = open_local(wired_rate);
+    if (!out->local && wired_rate != APP_AUDIO_RATE) {
+        wired_rate = APP_AUDIO_RATE;
+        (void)app_dac_set_rate(wired_rate);
+        out->local = open_local(wired_rate);
+    }
     if (!out->local) {
         free(out);
         return NULL;
     }
+    out->rate = wired_rate;
     return out;
 }
 
@@ -467,6 +564,11 @@ audio_out *audio_out_open(unsigned int rate)
 bool audio_out_is_bluetooth(const audio_out *out)
 {
     return out && out->bluetooth;
+}
+
+unsigned int audio_out_get_rate(const audio_out *out)
+{
+    return out ? out->rate : APP_AUDIO_RATE;
 }
 
 unsigned int audio_out_get_version(const audio_out *out)

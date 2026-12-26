@@ -36,6 +36,8 @@ LDFLAGS += -no-pie -Wl,--dynamic-linker=$(DYNAMIC_LINKER)
 TARGET := build/podcast_radio
 PACKAGE_DIR := build/tfcard/apps/podcast_radio
 OBJECTS := build/main.o build/app.o build/audio_out.o build/stream_io.o build/ff_dec.o \
+           build/dyn_libs.o build/util.o build/store.o build/rss_sync.o build/downloader.o \
+           build/mp3_seek.o build/hls_demux.o build/radio_relay.o \
            build/player.o build/backend.o \
            build/wireless.o build/ui.o build/key_input.o \
            build/screen_control.o build/status_bar.o build/fbdev.o build/evdev.o
@@ -44,7 +46,11 @@ DISC_HW_LIB := $(DISC_HW)/lib/libdisc_hw.so.1
 TINYALSA_LIB := $(TINYALSA)/lib/libtinyalsa.so
 LIBS := $(LVGL)/lib/liblvgl.a $(FREETYPE)/lib/libfreetype.a $(DISC_HW_LIB) $(TINYALSA_LIB)
 
-.PHONY: all package clean
+HOST_CC ?= gcc
+HOST_CFLAGS := -O1 -g -D_GNU_SOURCE -I. -I$(DISC_HW)/include -fsanitize=address,undefined -Wall -Wextra -Werror -pthread
+HOST_LDFLAGS := -fsanitize=address,undefined -pthread -ldl -lm
+
+.PHONY: all package clean test-host
 
 all: $(TARGET)
 
@@ -71,6 +77,18 @@ build/evdev.o: $(LV_DRIVERS)/indev/evdev.c | build
 
 build:
 	mkdir -p $@
+
+test-host: | build
+	$(HOST_CC) $(HOST_CFLAGS) tests/test_stream_io.c tests/test_stub_log.c \
+		stream_io.c dyn_libs.c util.c mp3_seek.c $(HOST_LDFLAGS) -o build/test_stream_io
+	$(HOST_CC) $(HOST_CFLAGS) tests/test_store_rss.c tests/test_stub_log.c \
+		store.c rss_sync.c dyn_libs.c util.c $(HOST_LDFLAGS) -o build/test_store_rss
+	$(HOST_CC) $(HOST_CFLAGS) tests/test_mp3_hls.c tests/test_stub_log.c \
+		mp3_seek.c hls_demux.c radio_relay.c stream_io.c rss_sync.c store.c dyn_libs.c util.c \
+		$(HOST_LDFLAGS) -o build/test_mp3_hls
+	$(HOST_CC) $(HOST_CFLAGS) tests/test_downloader.c tests/test_stub_log.c \
+		downloader.c store.c dyn_libs.c util.c $(HOST_LDFLAGS) -o build/test_downloader
+	python3 tests/run_host_tests.py build
 
 clean:
 	rm -rf build

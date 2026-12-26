@@ -1,6 +1,8 @@
 #ifndef DISC_PR_FF_DEC_H
 #define DISC_PR_FF_DEC_H
 
+#include "stream_io.h"
+
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -58,7 +60,15 @@ ff_dec_status_t ff_dec_open(ff_dec_t **out, const char *url, bool is_live,
                             ff_dec_abort_fn abort_cb, void *abort_ctx,
                             ff_dec_info_t *info);
 
-/* Decode interleaved stereo 48000 Hz S32_LE PCM into pcm_out (up to max_frames). */
+/* Open from an already-opened stream_io_t (takes ownership of io even on error). */
+ff_dec_status_t ff_dec_open_io(ff_dec_t **out, stream_io_t *io, const char *hint_url,
+                               bool is_live, ff_dec_abort_fn abort_cb, void *abort_ctx,
+                               ff_dec_info_t *info);
+
+/* Configure target output sample rate (Hz); defaults to 48000. */
+void ff_dec_set_output_rate(ff_dec_t *dec, int dst_rate);
+
+/* Decode interleaved stereo dst_rate S32_LE PCM into pcm_out (up to max_frames). */
 ff_dec_status_t ff_dec_read(ff_dec_t *dec, int32_t *pcm_out,
                             unsigned int max_frames, unsigned int *frames_out);
 

@@ -3,5 +3,6 @@
 
 void status_bar_create(void);
 void status_bar_update(void);
+void status_bar_check_battery_guard(void);
 
 #endif

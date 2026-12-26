@@ -18,6 +18,8 @@ void wireless_stop_bt_async(void);
 bool wireless_bt_stopping(void);
 bool wireless_bt_running(void);
 bool wireless_send_bt(const char *line);
+void wireless_set_wifi_powersave(bool enable);
+int wireless_get_poll_fds(int *fds, int max_fds);
 
 void wireless_poll(void);
 void wireless_shutdown(void);

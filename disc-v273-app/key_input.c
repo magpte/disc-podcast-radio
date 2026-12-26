@@ -7,6 +7,7 @@
 
 #include "app.h"
 #include "disc_hw.h"
+#include "lvgl/lvgl.h"
 #include "player.h"
 #include "screen_control.h"
 #include "ui.h"
@@ -33,6 +34,11 @@ bool key_input_open(void)
     return key_fd >= 0;
 }
 
+int key_input_get_fd(void)
+{
+    return key_fd;
+}
+
 void key_input_close(void)
 {
     if (key_fd < 0)
@@ -57,6 +63,8 @@ void key_input_poll(void)
         }
         if (value != 1 && value != 2)
             continue;
+        if (!screen_control_is_off())
+            lv_disp_trig_activity(NULL);
         disc_hw_key key = disc_hw_key_from_code(code);
         switch (key) {
         case DISC_HW_KEY_POWER:

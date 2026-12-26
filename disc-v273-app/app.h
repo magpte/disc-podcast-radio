@@ -13,9 +13,7 @@
 #define APP_VOLUME_DEFAULT 20U
 #define APP_BT_VOLUME_DEFAULT 55U
 #define APP_MIN_BRIGHTNESS 10
-#define APP_BACKEND_PORT 8888
 #define APP_IPC_DIR "/tmp/disc-podcast-radio"
-#define APP_NATIVE_SOCK "/tmp/disc-podcast-radio/player.sock"
 #define APP_TF_ROOT "/tmp/sdcard"
 
 typedef struct {
@@ -27,7 +25,6 @@ typedef struct {
     unsigned int volume;
     char app_dir[PATH_MAX];
     char data_dir[PATH_MAX];
-    pid_t backend_pid;
 
     bool wifi_ready;
     bool wifi_connected;
@@ -57,6 +54,12 @@ int app_set_volume(unsigned int percent);
 unsigned int app_get_volume(void);
 bool app_volume_is_bluetooth(void);
 void app_on_audio_route_changed(bool bt_active, const char *bt_mac);
+
+void app_dac_mark_ready(unsigned int initial_rate);
+bool app_dac_is_powered(void);
+int app_dac_set_power(bool powered);
+int app_dac_set_rate(unsigned int rate_hz);
+int app_dac_set_mute(bool muted);
 
 void app_set_wifi_state(bool ready, bool connected, const char *ip, const char *ssid, const char *bssid);
 void app_get_wifi_state(bool *ready, bool *connected, char *ip, size_t ip_sz, char *ssid, size_t ssid_sz);

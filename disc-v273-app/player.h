@@ -27,15 +27,17 @@ int player_init(void);
 void player_shutdown(void);
 bool player_needs_quick_exit(void);
 
-int player_play(const char *url, const char *media_type,
-                const char *title, const char *subtitle,
-                int resume_sec, int dur_sec);
+int player_play(const char *play_url, const char *orig_url,
+                const char *media_type, const char *title,
+                const char *subtitle, int resume_sec, int dur_sec);
 void player_set_connecting_hint(const char *media_type, const char *title, const char *subtitle);
 void player_toggle_pause(void);
 void player_set_paused(bool paused);
 void player_request_stop(void);
 void player_request_seek(int sec);
 void player_seek_relative(int delta_sec);
+void player_save_breakpoint_now(void);
+void player_notify_dac_ready(void);
 void player_get_snapshot(player_snapshot_t *out);
 
 #endif

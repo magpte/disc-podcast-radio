@@ -2,10 +2,13 @@
 
 #include <stdio.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "app.h"
+#include "backend.h"
 #include "disc_hw.h"
 #include "lvgl/lvgl.h"
+#include "player.h"
 
 #define BATTERY_DIR "/sys/class/power_supply/cw221X-bat"
 #define STATUS_UPDATE_MS 2000
@@ -16,6 +19,12 @@ static lv_obj_t *bt_icon;
 static lv_obj_t *bat_label;
 static uint32_t last_update_ms;
 static bool initialized;
+static uint32_t last_guard_ms;
+static bool guard_init;
+static bool low_bat_warned;
+static bool crit_bat_saved;
+static uint32_t last_overtemp_ms;
+static bool overtemp_logged;
 
 static uint32_t mono_ms(void)
 {
@@ -109,5 +118,54 @@ void status_bar_update(void)
         lv_label_set_text_fmt(bat_label, "%d%%", cap);
         lv_obj_set_style_text_color(bat_label,
             cap <= 15 ? lv_color_hex(0xF87171) : lv_color_hex(0xE8EAF0), 0);
+    }
+}
+
+void status_bar_check_battery_guard(void)
+{
+    uint32_t now = mono_ms();
+    if (guard_init && (uint32_t)(now - last_guard_ms) < 10000U)
+        return;
+    guard_init = true;
+    last_guard_ms = now;
+
+    int cap = read_battery_capacity();
+    int current = 0;
+    bool charging = (disc_hw_battery_current_raw(&current) == 0 && current > 0);
+    int uv = 0;
+    bool uv_ok = (disc_hw_battery_voltage_uv(&uv) == 0);
+    int temp_dc = 0;
+    bool temp_ok = (disc_hw_battery_temperature_decic(&temp_dc) == 0);
+
+    if (charging) {
+        low_bat_warned = false;
+        crit_bat_saved = false;
+    } else {
+        bool is_crit = (cap >= 0 && cap <= 2) || (uv_ok && uv > 2500000 && uv <= 3350000);
+        bool is_low = (cap >= 0 && cap <= 5) || (uv_ok && uv > 2500000 && uv <= 3450000);
+        if (is_low && !low_bat_warned) {
+            low_bat_warned = true;
+            app_logf("battery", "Low battery: cap=%d%% v=%dmV temp=%.1fC; saving breakpoint & volume",
+                     cap, uv_ok ? (uv / 1000) : 0, temp_ok ? ((double)temp_dc / 10.0) : 0.0);
+            player_save_breakpoint_now();
+            app_sync_system_volume();
+        }
+        if (is_crit && !crit_bat_saved) {
+            crit_bat_saved = true;
+            app_logf("battery", "Critical battery: cap=%d%% v=%dmV; pausing playback & syncing",
+                     cap, uv_ok ? (uv / 1000) : 0);
+            player_set_paused(true);
+            player_save_breakpoint_now();
+            app_sync_system_volume();
+            sync();
+        }
+    }
+
+    if (temp_ok && temp_dc >= 550 &&
+        (!overtemp_logged || (uint32_t)(now - last_overtemp_ms) >= 60000U)) {
+        overtemp_logged = true;
+        last_overtemp_ms = now;
+        app_logf("battery", "High battery temp: %.1fC; pausing downloads", (double)temp_dc / 10.0);
+        backend_request_pause_all_downloads();
     }
 }
