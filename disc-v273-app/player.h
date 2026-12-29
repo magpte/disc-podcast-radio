@@ -18,6 +18,9 @@ typedef struct {
     int pos_sec;
     int dur_sec;
     bool bt_active;
+    bool dsee_active;
+    int dsee_eff_mode;
+    unsigned int out_rate;
     char media_type[16];
     char title[192];
     char subtitle[128];
@@ -39,6 +42,8 @@ void player_request_seek(int sec);
 void player_seek_relative(int delta_sec);
 void player_save_breakpoint_now(void);
 void player_notify_dac_ready(void);
+void player_set_dsee_mode(int mode);
+int player_get_dsee_mode(void);
 void player_get_snapshot(player_snapshot_t *out);
 
 #endif

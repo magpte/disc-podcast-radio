@@ -2,6 +2,7 @@
 
 #include "app.h"
 #include "downloader.h"
+#include "dsee_stage.h"
 #include "player.h"
 #include "pod_discover.h"
 #include "rss_sync.h"
@@ -43,6 +44,7 @@ static char g_pl_cur_url[512];
 static char g_pl_cur_title[160];
 static char g_pl_cur_feed[64];
 static atomic_int g_auto_sleep_sec = 60;
+static atomic_int g_dsee_mode = 0;
 static pthread_mutex_t g_bt_codec_lock = PTHREAD_MUTEX_INITIALIZER;
 static char g_bt_codec[16] = "sbc";
 
@@ -229,6 +231,9 @@ int backend_start(void)
         store_load_playlist_snapshot(&g_playlist);
         mark_playlist_flags(&g_feeds, &g_playlist);
         atomic_store(&g_auto_sleep_sec, store_get_auto_sleep_sec());
+        int dm = store_get_dsee_mode();
+        atomic_store(&g_dsee_mode, dm);
+        player_set_dsee_mode(dm);
         char codec[16];
         store_get_bt_codec(codec, sizeof(codec));
         pthread_mutex_lock(&g_bt_codec_lock);
@@ -735,4 +740,17 @@ void backend_request_set_bt_codec(const char *codec)
     util_copy_str(g_bt_codec, sizeof(g_bt_codec), norm);
     pthread_mutex_unlock(&g_bt_codec_lock);
     (void)store_set_bt_codec(norm);
+}
+
+int backend_get_dsee_mode(void)
+{
+    return atomic_load(&g_dsee_mode);
+}
+
+void backend_request_set_dsee_mode(int mode)
+{
+    int norm = dsee_stage_clamp_mode(mode);
+    atomic_store(&g_dsee_mode, norm);
+    player_set_dsee_mode(norm);
+    (void)store_set_dsee_mode(norm);
 }

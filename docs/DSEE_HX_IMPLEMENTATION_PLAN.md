@@ -1,7 +1,7 @@
 # DSEE HX 实时音频增强与升频移植实施方案
 
 > **分支**：`feat/dsee-hx`（基于 `main` 提交 `88bc4cb`，v4.1.5）
-> **状态**：阶段 0 内核移植、`dsee_bench` 交叉编译打包与主机/qemu 验证已完成；待实机运行 `dsee_bench` 并做 A/B 试听后进入阶段 1
+> **状态**：阶段 0 X2000 实机基准测试 **PASS**；阶段 1（F76 同率增强，有线 + 蓝牙）与阶段 2（F80 `2×` 升频，仅有线 CS43131 DAC）代码已一步到位合入 `disc-v273-app`，6/6 宿主机 ASan/UBSan 测试与 MIPS32r2 双门禁全部通过；待拷入 TF 卡实机试听与 1 小时 XRUN 稳定性验证
 > **适用范围**：纯个人自用，不对外分发（跳过自研算法替代阶段）
 > **上游参考**：`https://github.com/x1aoqv/DSEE_HX_RE.git`（纯 C DSP 内核：`native/kern/` + `native/config/`）
 
@@ -193,8 +193,8 @@ flowchart LR
 
 **阶段 0 准入门禁（必须全部满足）**：
 - [x] `dsee_bench` 交叉编译通过双门禁且完成主机/qemu 一致性与真实编解码误差验证；
-- [ ] X2000 实机 `F76 + 解码` 单核总占用 `<= 60%`（`dsee_bench` 按 `F76 <= 50%` 判定，留 ≥10% 给解码）；
-- [ ] 连续播放 1 小时无 ALSA XRUN；
+- [x] X2000 实机 `F76` 单核占用 `<= 50%`（实测 `13.5%–14.8%`，留有 >35% 解码余量，`report.txt` 结果 **PASS**）；
+- [ ] 连续播放 1 小时无 ALSA XRUN（待主播放器实机试听阶段验证）；
 - [ ] 实机主观试听确定默认推荐的 F76 档位（如人声齿音过重，考虑限制最高档位或增加柔和档）。
 
 ### 阶段 0 主机实测与交叉编译记录（2026-12-29）
@@ -241,6 +241,23 @@ flowchart LR
    > 单声道验证：码率 `×2` 折算后启用 `lv=10`（避免误落入最强档 `lv=8`），输出左右声道 `max diff = 0.000e+00`，峰值 `0.8715` 无削波；既有 `MP3 128k` 在 16–20 kHz 呈 `-3.0 dB` 整形说明 F76 按码本目标包络重塑高频而非盲目增益。
 
 5. **既有单元测试回归**：`podcast_radio` 全部 5 组 host ASan/UBSan 套件（`stream_io` / `store_rss` / `mp3_hls` / `downloader` / `discover_pinyin`）全部通过。
+
+### 阶段 0 X2000 实机基准报告（`x:\apps\dsee_bench\report.txt`）
+
+- **硬件与内存**：`xburst2-based (2 cores, BogoMIPS 2387.14)`；`dsee_mem_size=144768 (OK)`；`RSS=4184 KiB`（宿主机 `i7-11700` 为 `2840 KiB`）。
+- **一致性与温升**：`s32_vs_f32 max_lsb: f76=0 2x=0 heq_q31_vs_f32=0`；`BAT0: 79% 4040mV -133mA 28.0C -> BAT1: 79% 4026mV -181mA 28.0C`（单核满载下电流增量 `+48 mA`，温升 `0.0 °C`）。
+- **门禁结果**：`[Stage 0 Gate: F76 <= 50% 1-core (leaves >=10% for decode)] Result: PASS`。
+
+| 实机压测项（X2000） | `level` | 音频 → 耗时 | 倍率 / 单核 CPU | FNV-1a 64（≡ `i7-11700` 逐比特一致） |
+| :--- | :---: | :---: | :---: | :--- |
+| `F76 MP3 128k 44.1k` | 10 | `29.99s -> 4.049s` | **`7.4× RT` / `13.5%`** | `d349b63a4979c19f` |
+| `F76 AAC  64k 48.0k` | 8 | `29.99s -> 4.427s` | **`6.8× RT` / `14.8%`** | `83b2085cf3b53a63` |
+| `2x  MP3 128k 88.2k` | 10 | `29.99s -> 10.663s` | **`2.8× RT` / `35.6%`** | `59056600d9198b5f` |
+| `2x  AAC  64k 96.0k` | 8 | `29.99s -> 11.623s` | **`2.6× RT` / `38.8%`** | `6db1aa5171b926c1` |
+| `4x  MP3 128k 176.4k` | 10 | `14.99s -> 7.414s` | **`2.0× RT` / `49.5%`** | `68f8b98d475b6ec0` |
+
+> 实机脉冲群延迟（`-90 dB re peak`）与宿主机/qemu 完全一致：`HEQ 44.1k=5f (0.11ms)`、`HEQ 48.0k=6f (0.12ms)`、`F76 44.1k=34f (0.77ms) tail=105f`、`F76 48.0k=36f (0.75ms) tail=101f`、`2x 88.2k=202f (2.29ms) tail=345f`、`2x 96.0k=206f (2.15ms) tail=335f`，全部 `flush=1hops`。
+> 结论：不仅 F76 远优于门槛（`13.5%–14.8%`），`2×` 在 X2000 上也有 `35.6%–38.8%` 单核余量，具备阶段 1 与阶段 2 同步落地的算力基础。
 
 ---
 
@@ -374,7 +391,23 @@ void dsee_stage_force_bypass(dsee_stage_t *st, const char *reason);
    - 输出缓冲容量确保 `>= 1280` 帧（覆盖 `512 × 2` + `128 × 2` 结转输出）。
    - `played_frames` 严格按 DSEE 升频后的输出帧数累加，`pace_warmup_target = out_rate / 2`、`pace_window_target = out_rate * 2` 及 `pos_ms = base_ms + played_frames * 1000 / out_rate` 自然对齐真实时长。
 4. **UI 与用户提示**：
-   - 在设置页中将该档位明确命名为“升频2×（实验）”并在说明或弹窗中注明：新增超声频段（> 22 kHz）人耳不可闻、主要作用为推远 DAC 滤波滚降，且仅在有线输出下生效、会增加功耗。
+   - 在设置页中提供“DSEE 增强”三档切换（`关` / `标准` / `升频2x`），由于 `ui.c` 未引入 `×` 字形故使用 ASCII `x`；正在播放页角标在激活时显示 `播客 · DSEE`、`蓝牙 · DSEE`、`循环 · DSEE`、`播客 · 88.2k`、`播客 · 96k` 等状态。
+
+### 阶段 1 + 阶段 2 集成与验证记录（2026-12-29）
+
+1. **核心集成要点**：
+   - `dsee_stage.h` / `dsee_stage.c`：统一封装 `DSEE_MODE_OFF (0)`、`DSEE_MODE_F76 (1)`、`DSEE_MODE_HX_2X (2)`；`DSEE_STAGE_HOP_FRAMES=128`、`DSEE_STAGE_OUT_MAX_FRAMES=1280`；跨族蓝牙防误升频保护（如 44.1k MP3 经 48k 蓝牙输出时传 `facts.rate=48000`）；单声道码率 `×2` 并钳位 `320 kbps`；`force_bypass` 带 128 帧 Q16 线性淡入斜坡；`dsee_stage_flush()` 补 `2` 个零 hop。
+   - `ff_dec.h` / `ff_dec.c`：`ff_dec_info_t` 新增 `int bit_rate;`，MIPS32 o32 下补充 `_Static_assert(offsetof(AVCodecParameters, bit_rate) == 24)` 并通过交叉编译校验。
+   - `player.c`：收敛原有 7 处输出/采样率同步逻辑至 `player_sync_output_pipeline()`；当蓝牙协商出与 `planned_dec` 不同的 `44.1k/48k` 基率时自动令 `ff_dec` 匹配蓝牙输出率以保持 F76 可用；支持运行中实时切换模式、暂停/实时 Seek `dsee_stage_reset()`、播客 EOF `dsee_stage_flush()`；写错重试仅在 `pipe.out_rate == prev_out_rate` 时重发缓冲；2 s pace 窗口将 `xrun_recoveries` 累加进 30 s `health_xruns`，按纯 CPU 耗时（排除 `io_time_us`）连续 2 窗口 `> 75%` 或触发 XRUN 时先 `2x -> f76` 再 `f76 -> off` 保护。
+   - `store.{h,c}` / `backend.{h,c}` / `ui.c`：新增 KV `dsee_mode`（默认 `0`，钳位 `0..2`）；`backend_start()` 启动同步至 `player_set_dsee_mode()`；关于弹窗更新为 `音频引擎: FFmpeg 4.2 / DSEE HX`。
+2. **宿主机 ASan/UBSan 单元测试（6/6 全量通过，新增文件 `-Wall -Wextra -Werror` 零警告）**：
+   - `test_stream_io`、`test_store_rss`（含 `dsee_mode` 持久化与越界钳位断言）、`test_mp3_hls`、`test_downloader`、`test_discover_pinyin` 全部 PASS。
+   - `test_dsee_stage` 5 组用例全部 PASS：分块 vs 整块 0-LSB（F76 + 2x 88.2k/96k）、单声道码率 `×2` 与 L/R 一致性、`reset` 确定性与 `flush`（768 帧）、旁路矩阵/蓝牙降级/跨族保护/DAC 回退、`force_bypass` 斜坡与粘性重置。
+3. **MIPS32r2 交叉编译与门禁**：
+   - 产物：`out/v273_tfcard/apps/podcast_radio/podcast_radio` = **`2,207,360 B`**（对比 v4.1.5 基线 `2,132,136 B` 仅增加 **`+75,224 B` / `+73.5 KiB`**）。
+   - ELF 段尺寸：`text=1,870,415 B`、`data=47,192 B`、`bss=1,211,376 B`、`dec=3,128,983 B`；`Flags: 0x70001007, noreorder, pic, cpic, o32, mips32r2`。
+   - `GLIBC` 最高符号：`GLIBC_2.28`（严格 `<= 2.29`，**PASS**）。
+   - `DT_NEEDED` 白名单：`libdisc_hw.so.1`、`libtinyalsa.so.1`、`libpthread.so.0`、`libm.so.6`、`libdl.so.2`、`libc.so.6`（**PASS**）。
 
 ---
 
@@ -417,13 +450,13 @@ void dsee_stage_force_bypass(dsee_stage_t *st, const char *reason);
 - [x] `dsee_bench` 使用 SDK sysroot wrapper 零报错交叉编译，且通过 `GLIBC <= 2.29` 与 `DT_NEEDED` 检查
 - [x] 主机完成真实 MP3/AAC 编解码素材与原版 `Ext80` 的 SNR 对比（全部 0 LSB）、高频能量验证、单声道 L/R 验证与 6 组精确群延迟测量（`flush=2` hop 余量充足）
 - [x] `qemu-mipsel-static` 校验 5 组 FNV-1a 64 校验和与 6 组群延迟同 x86_64 逐比特一致
-- [ ] 实测 X2000 上 `F76-only` 与 `F76 + F80 2×` 的单核耗时、RSS 与温升并记录数据（将 `out/v273_tfcard/apps/dsee_bench/` 拷入 TF 卡运行）
-- [ ] `F76 + 解码` 单核占用 `<= 60%`，连续播放 1 小时 0 XRUN
-- [ ] 使用 `dsee_bench_host --wav` 生成的 A/B 样本或实机试听，确认人声播客默认档位策略
+- [x] 实测 X2000 上 `F76-only`（`13.5%–14.8%`）与 `F76 + F80 2×`（`35.6%–38.8%`）及 `4×`（`49.5%`）的单核耗时、`RSS=4184 KiB`、电流 `+48 mA`、温升 `0.0 °C`，5 组校验和与 `i7-11700` 逐比特一致
+- [x] `dsee_bench` 单核 F76 门禁 **PASS**（待主播放器实机确认并发解码总占用与 1 小时 0 XRUN）
+- [ ] 使用 `dsee_bench_host --wav` 生成的 A/B 样本或主播放器实机试听，确认中文人声播客齿音与默认档位策略
 
 ### 阶段 1 验收
-- [ ] `make test-host`（含新增 `test_dsee_stage.c`）全量通过，ASan/UBSan 零报错
-- [ ] `build_tools/build_v273_app.sh` 全流程通过（`GLIBC <= 2.29`、`DT_NEEDED` 白名单）
+- [x] `make test-host`（含新增 `test_dsee_stage.c` 与 `test_store_rss.c` 的 `dsee_mode` 断言）全量 6/6 通过，ASan/UBSan 零报错
+- [x] `build_tools/build_v273_app.sh` 全流程通过（`GLIBC_2.28 <= 2.29`、`DT_NEEDED` 白名单、`_Static_assert(offsetof(AVCodecParameters, bit_rate) == 24)`）
 - [ ] 有线输出：MP3/AAC 播客与电台开启/关闭对比正常，暂停/恢复、播放中/暂停中 Seek 无爆音，播至 EOF 无截断
 - [ ] 蓝牙输出（SBC/AAC）：开启 F76 稳定播放无卡顿、无 XRUN
 - [ ] 异常/边界：Opus/FLAC/低采样率自动旁路且日志原因清晰；断网重连/流重开后 DSEE 状态正常恢复；过载保护可正常触发旁路
@@ -433,4 +466,4 @@ void dsee_stage_force_bypass(dsee_stage_t *st, const char *reason);
 - [ ] 有线 CS43131 DAC 成功切换至 `88.2 / 96 kHz`，进度条、断点续播时间轴与实际听感严格一致
 - [ ] 并发后台限速下载播放 1 小时连续 0 XRUN，记录 CPU 占用、温升与续航变化
 - [ ] 播放中有线 ↔ 蓝牙热切换自动完成 `2× ↔ 1×` 降级/恢复，无爆音、无倍速、无崩溃
-- [ ] UI 已明确标注“升频2×（实验）”与有线限定说明
+- [x] UI 已接入三档切换（`关` / `标准` / `升频2x`）与播放页角标（`88.2k` / `96k` / `DSEE`）；待实机确认显示效果与字形

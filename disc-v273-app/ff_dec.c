@@ -42,6 +42,7 @@ _Static_assert(offsetof(AVFormatContext, opaque) == 1320, "AVFormatContext.opaqu
 _Static_assert(offsetof(AVFormatContext, io_open) == 1352, "AVFormatContext.io_open mismatch");
 _Static_assert(offsetof(AVFormatContext, io_close) == 1356, "AVFormatContext.io_close mismatch");
 _Static_assert(offsetof(AVStream, codecpar) == 176, "AVStream.codecpar mismatch");
+_Static_assert(offsetof(AVCodecParameters, bit_rate) == 24, "AVCodecParameters.bit_rate mismatch");
 _Static_assert(offsetof(AVFrame, nb_samples) == 76, "AVFrame.nb_samples mismatch");
 _Static_assert(offsetof(AVFrame, format) == 80, "AVFrame.format mismatch");
 _Static_assert(offsetof(AVFrame, sample_rate) == 232, "AVFrame.sample_rate mismatch");
@@ -153,6 +154,7 @@ struct ff_dec {
     int src_channels;
     int64_t src_layout;
     int src_fmt;
+    int bit_rate;
     int duration_sec;
     int64_t total_bytes;
 
@@ -529,6 +531,9 @@ ff_dec_status_t ff_dec_open_io(ff_dec_t **out, stream_io_t *io, const char *hint
     dec->src_rate = dec->dec_ctx->sample_rate;
     dec->src_channels = dec->dec_ctx->channels;
     dec->src_fmt = dec->dec_ctx->sample_fmt;
+    dec->bit_rate = 0;
+    if (st->codecpar && st->codecpar->bit_rate > 0 && st->codecpar->bit_rate <= 10000000LL)
+        dec->bit_rate = (int)st->codecpar->bit_rate;
 
     if (dec->fmt_ctx->duration > 0) {
         dec->duration_sec = (int)(dec->fmt_ctx->duration / AV_TIME_BASE);
@@ -554,6 +559,7 @@ ff_dec_status_t ff_dec_open_io(ff_dec_t **out, stream_io_t *io, const char *hint
         info->src_rate = dec->src_rate;
         info->src_channels = dec->src_channels;
         info->src_fmt = dec->src_fmt;
+        info->bit_rate = dec->bit_rate;
         info->dst_rate = dec->dst_rate;
         info->duration_sec = dec->duration_sec;
         info->seekable = dec->seekable;

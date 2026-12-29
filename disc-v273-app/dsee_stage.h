@@ -1,0 +1,69 @@
+#ifndef DISC_PR_DSEE_STAGE_H
+#define DISC_PR_DSEE_STAGE_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#define DSEE_STAGE_HOP_FRAMES     128U
+#define DSEE_STAGE_OUT_MAX_FRAMES 1280U /* covers 512*2 + 128*2 carry output */
+
+typedef enum {
+    DSEE_MODE_OFF   = 0,
+    DSEE_MODE_F76   = 1, /* Stage 1: HEQ + F76 same-rate (wired + BT) */
+    DSEE_MODE_HX_2X = 2, /* Stage 2: HEQ + F76 + F80 2x (wired only) */
+} dsee_mode_t;
+
+typedef struct {
+    dsee_mode_t user_mode;
+    const char *codec;
+    int src_rate;
+    int src_channels;
+    int bit_rate_bps;
+    int dec_rate;
+    int out_rate;
+    bool is_bluetooth;
+    bool legacy_decoder;
+} dsee_stage_cfg_t;
+
+typedef struct dsee_stage dsee_stage_t;
+
+bool dsee_stage_codec_supported(const char *codec);
+int dsee_stage_clamp_mode(int mode);
+const char *dsee_stage_mode_name(dsee_mode_t mode);
+
+/*
+ * Plan decoder & output sample rates for a stream before opening audio_out.
+ * Returns desired output rate (Hz), or 0 if DSEE will be bypassed.
+ */
+unsigned int dsee_stage_plan_rates(dsee_mode_t mode, const char *codec,
+                                   int src_rate, bool is_bluetooth,
+                                   bool legacy_decoder,
+                                   unsigned int *dec_rate_out,
+                                   dsee_mode_t *eff_mode_out,
+                                   const char **reason_out);
+
+dsee_stage_t *dsee_stage_create(void);
+void dsee_stage_destroy(dsee_stage_t *st);
+
+bool dsee_stage_configure(dsee_stage_t *st, const dsee_stage_cfg_t *cfg,
+                          const char **reason_out);
+
+bool dsee_stage_is_active(const dsee_stage_t *st);
+dsee_mode_t dsee_stage_effective_mode(const dsee_stage_t *st);
+int dsee_stage_level(const dsee_stage_t *st);
+const char *dsee_stage_bypass_reason(const dsee_stage_t *st);
+
+int dsee_stage_process(dsee_stage_t *st, const int32_t *in_pcm,
+                       unsigned int in_frames, int32_t *out_pcm,
+                       unsigned int out_cap_frames,
+                       unsigned int *out_frames_out);
+
+void dsee_stage_reset(dsee_stage_t *st);
+
+int dsee_stage_flush(dsee_stage_t *st, int32_t *out_pcm,
+                     unsigned int out_cap_frames,
+                     unsigned int *out_frames_out);
+
+void dsee_stage_force_bypass(dsee_stage_t *st, const char *reason);
+
+#endif /* DISC_PR_DSEE_STAGE_H */

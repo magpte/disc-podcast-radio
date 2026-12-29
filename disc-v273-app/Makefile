@@ -20,6 +20,14 @@ TINYALSA ?= $(THIRD_PARTY)/tinyalsa
 DISC_HW ?= $(SDK_ROOT)
 FIIO_DECODER ?= $(THIRD_PARTY)/fiio_decoder
 
+DSEE_INC := -Idsee/kern/include -Idsee/kern/common -Idsee/kern/common/ext80 \
+            -Idsee/kern/open/codebook -Idsee/kern/dsx -Idsee/kern/dsx/band \
+            -Idsee/kern/dsx/upsample -Idsee/config/include -Idsee/config/probe
+DSEE_SRCS := $(shell find dsee/kern dsee/config -name '*.c' | sort)
+DSEE_OBJS := $(patsubst dsee/%.c,build/dsee/%.o,$(DSEE_SRCS))
+DSEE_CFLAGS := -O2 -std=gnu11 -fno-strict-aliasing -ffp-contract=off -w -fno-stack-protector -U_FORTIFY_SOURCE
+
+CPPFLAGS += $(DSEE_INC)
 CPPFLAGS += -I$(LVGL)/include -I$(LVGL)/include/lvgl/src
 CPPFLAGS += -I$(FREETYPE)/include/freetype2
 CPPFLAGS += -I$(LV_DRIVERS) -I$(LV_DRIVERS)/display -I$(LV_DRIVERS)/indev
@@ -36,6 +44,7 @@ LDFLAGS += -no-pie -Wl,--dynamic-linker=$(DYNAMIC_LINKER)
 TARGET := build/podcast_radio
 PACKAGE_DIR := build/tfcard/apps/podcast_radio
 OBJECTS := build/main.o build/app.o build/audio_out.o build/stream_io.o build/ff_dec.o \
+           build/dsee_stage.o $(DSEE_OBJS) \
            build/dyn_libs.o build/util.o build/store.o build/rss_sync.o build/downloader.o \
            build/mp3_seek.o build/hls_demux.o build/radio_relay.o \
            build/pinyin_ime.o build/pod_discover.o build/discover_ui.o \
@@ -70,6 +79,10 @@ $(TARGET): $(OBJECTS) $(LIBS) Makefile
 build/%.o: %.c | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
 
+build/dsee/%.o: dsee/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(DSEE_INC) -D_GNU_SOURCE $(DSEE_CFLAGS) -c $< -o $@
+
 build/fbdev.o: $(LV_DRIVERS)/display/fbdev.c | build
 	$(CC) $(CPPFLAGS) $(filter-out -Wextra,$(CFLAGS)) -c $< -o $@
 
@@ -92,6 +105,15 @@ test-host: | build
 	$(HOST_CC) $(HOST_CFLAGS) tests/test_discover_pinyin.c tests/test_stub_log.c \
 		pinyin_ime.c pod_discover.c rss_sync.c store.c dyn_libs.c util.c \
 		$(HOST_LDFLAGS) -o build/test_discover_pinyin
+	$(HOST_CC) -O1 -g -D_GNU_SOURCE -I. $(DSEE_INC) -std=gnu11 -fno-strict-aliasing -ffp-contract=off \
+		-fsanitize=address,undefined -fno-sanitize-recover=undefined -Wall -Wextra -Werror \
+		-c dsee_stage.c -o build/test_dsee_stage_impl.o
+	$(HOST_CC) -O1 -g -D_GNU_SOURCE -I. $(DSEE_INC) -std=gnu11 -fno-strict-aliasing -ffp-contract=off \
+		-fsanitize=address,undefined -fno-sanitize-recover=undefined -Wall -Wextra -Werror \
+		-c tests/test_dsee_stage.c -o build/test_dsee_stage_main.o
+	$(HOST_CC) -O1 -g -D_GNU_SOURCE $(DSEE_INC) -std=gnu11 -fno-strict-aliasing -ffp-contract=off \
+		-fsanitize=address,undefined -fno-sanitize-recover=undefined -w \
+		build/test_dsee_stage_main.o build/test_dsee_stage_impl.o $(DSEE_SRCS) -lm -o build/test_dsee_stage
 	python3 tests/run_host_tests.py build
 
 clean:

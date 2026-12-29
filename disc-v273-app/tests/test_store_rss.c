@@ -148,6 +148,12 @@ int main(int argc, char **argv)
         char codec[16];
         store_get_bt_codec(codec, sizeof(codec));
         assert(strcmp(codec, "sbc") == 0);
+
+        assert(store_get_dsee_mode() == 0);
+        assert(store_set_dsee_mode(1) && store_get_dsee_mode() == 1);
+        assert(store_set_dsee_mode(2) && store_get_dsee_mode() == 2);
+        assert(store_set_dsee_mode(99) && store_get_dsee_mode() == 0);
+        assert(store_set_dsee_mode(-3) && store_get_dsee_mode() == 0);
         assert(store_set_bt_codec("AAC"));
         store_get_bt_codec(codec, sizeof(codec));
         assert(strcmp(codec, "aac") == 0);

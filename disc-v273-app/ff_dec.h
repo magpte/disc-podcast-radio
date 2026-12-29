@@ -22,6 +22,7 @@ typedef struct {
     int src_rate;
     int src_channels;
     int src_fmt;
+    int bit_rate;       /* bps, 0 if unknown */
     int dst_rate;       /* 48000 */
     int duration_sec;   /* 0 if unknown/live */
     bool seekable;

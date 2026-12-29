@@ -1,6 +1,7 @@
 #define MAKE_NEW_FIIO_DECODER
 #include "fiio_decoder.h"
 #include "downloader.h"
+#include "dsee_stage.h"
 #include "ff_dec.h"
 #include "mp3_seek.h"
 #include "player.h"
@@ -77,6 +78,9 @@ static char cur_error[192];
 static int cur_dur_sec;
 static int64_t cur_pos_ms;
 static bool cur_bt_active;
+static bool cur_dsee_active;
+static int cur_dsee_eff_mode;
+static unsigned int cur_out_rate;
 
 static atomic_uint active_gen;
 static atomic_bool stop_flag;
@@ -85,6 +89,7 @@ static atomic_bool seek_flag;
 static atomic_int seek_target_sec;
 static atomic_bool shutdown_flag;
 static atomic_bool worker_exited;
+static atomic_int dsee_req_mode;
 static bool quick_exit_needed;
 
 static pthread_t worker_thread;
@@ -572,7 +577,147 @@ static bool ensure_audio_out(audio_out **out_ptr, unsigned int gen, unsigned int
     return true;
 }
 
-static void run_play_job(play_job_t *job, audio_out **out_ptr)
+typedef struct {
+    unsigned int dec_rate;
+    unsigned int out_rate;
+    int applied_user_mode;
+    bool dsee_active;
+    dsee_mode_t eff_mode;
+} player_pipeline_t;
+
+static void publish_dsee_state(unsigned int gen, bool active, dsee_mode_t eff_mode,
+                               unsigned int out_rate)
+{
+    pthread_mutex_lock(&state_lock);
+    if (gen == 0 || atomic_load(&active_gen) == gen) {
+        cur_dsee_active = active;
+        cur_dsee_eff_mode = (int)eff_mode;
+        cur_out_rate = out_rate;
+    }
+    pthread_mutex_unlock(&state_lock);
+}
+
+static void reset_pace_window(unsigned int *warmup_frames, unsigned int *window_frames,
+                              uint64_t *window_start_ms, uint64_t *safe_frames,
+                              uint64_t played_frames,
+                              uint64_t *win_dec_ms, uint64_t *win_max_dec_ms,
+                              uint64_t *win_wr_ms, uint64_t *win_max_wr_ms,
+                              uint64_t *win_dsp_ms, uint64_t *win_max_dsp_ms,
+                              const ff_dec_t *fdec, ff_dec_stats_t *pace_ff_prev)
+{
+    *warmup_frames = 0;
+    *window_frames = 0;
+    *window_start_ms = 0;
+    *safe_frames = played_frames;
+    *win_dec_ms = *win_max_dec_ms = 0;
+    *win_wr_ms = *win_max_wr_ms = 0;
+    *win_dsp_ms = *win_max_dsp_ms = 0;
+    if (fdec && pace_ff_prev)
+        ff_dec_get_stats(fdec, pace_ff_prev);
+}
+
+static bool player_sync_output_pipeline(audio_out **out_ptr, unsigned int gen,
+                                        ff_dec_t *fdec, const ff_dec_info_t *finfo,
+                                        bool use_legacy_so, unsigned int preferred_rate,
+                                        dsee_stage_t *dsee, int max_mode,
+                                        player_pipeline_t *pipe)
+{
+    int req = dsee_stage_clamp_mode(atomic_load(&dsee_req_mode));
+    int cap = dsee_stage_clamp_mode(max_mode);
+    int user_mode = (req < cap) ? req : cap;
+    bool plan_bt = audio_out_bluetooth_active();
+    const char *codec = (!use_legacy_so && finfo) ? finfo->codec : "";
+    int src_rate = (!use_legacy_so && finfo) ? finfo->src_rate : 0;
+    int src_ch = (!use_legacy_so && finfo) ? finfo->src_channels : 0;
+    int br = (!use_legacy_so && finfo) ? finfo->bit_rate : 0;
+
+    unsigned int planned_dec = 0;
+    dsee_mode_t planned_eff = DSEE_MODE_OFF;
+    const char *plan_reason = "off";
+    unsigned int planned_out = dsee_stage_plan_rates(
+        (dsee_mode_t)user_mode, codec, src_rate, plan_bt,
+        (use_legacy_so || !fdec), &planned_dec, &planned_eff, &plan_reason);
+
+    unsigned int target_out_rate = (planned_out > 0) ? planned_out : preferred_rate;
+    if (!ensure_audio_out(out_ptr, gen, target_out_rate))
+        return false;
+
+    /* Re-check actual route in case BT connected/disconnected during open */
+    bool actual_bt = audio_out_is_bluetooth(*out_ptr);
+    if (actual_bt != plan_bt && dsee) {
+        planned_out = dsee_stage_plan_rates(
+            (dsee_mode_t)user_mode, codec, src_rate, actual_bt,
+            (use_legacy_so || !fdec), &planned_dec, &planned_eff, &plan_reason);
+        unsigned int retry_rate = (planned_out > 0) ? planned_out : preferred_rate;
+        if (!ensure_audio_out(out_ptr, gen, retry_rate))
+            return false;
+        actual_bt = audio_out_is_bluetooth(*out_ptr);
+    }
+
+    unsigned int out_rate = audio_out_get_rate(*out_ptr);
+    if (out_rate == 0)
+        out_rate = APP_AUDIO_RATE;
+
+    unsigned int dec_rate = out_rate;
+    bool active = false;
+    dsee_mode_t eff = DSEE_MODE_OFF;
+    const char *reason = plan_reason;
+
+    if (dsee && planned_out > 0 && planned_dec > 0) {
+        /* If BT negotiated 44.1k/48k different from planned_dec, let ff_dec match BT for F76. */
+        unsigned int cfg_dec_rate = planned_dec;
+        if (actual_bt && (out_rate == 44100U || out_rate == 48000U) && out_rate != cfg_dec_rate)
+            cfg_dec_rate = out_rate;
+
+        dsee_stage_cfg_t cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.user_mode = (dsee_mode_t)user_mode;
+        cfg.codec = codec;
+        cfg.src_rate = src_rate;
+        cfg.src_channels = src_ch;
+        cfg.bit_rate_bps = br;
+        cfg.dec_rate = (int)cfg_dec_rate;
+        cfg.out_rate = (int)out_rate;
+        cfg.is_bluetooth = actual_bt;
+        cfg.legacy_decoder = (use_legacy_so || !fdec);
+        active = dsee_stage_configure(dsee, &cfg, &reason);
+        if (active) {
+            dec_rate = cfg_dec_rate;
+            eff = dsee_stage_effective_mode(dsee);
+        }
+    } else if (dsee) {
+        (void)dsee_stage_configure(dsee, NULL, NULL);
+    }
+
+    if (fdec)
+        ff_dec_set_output_rate(fdec, (int)dec_rate);
+
+    if (pipe) {
+        pipe->dec_rate = dec_rate;
+        pipe->out_rate = out_rate;
+        pipe->applied_user_mode = req;
+        pipe->dsee_active = active;
+        pipe->eff_mode = eff;
+    }
+    publish_dsee_state(gen, active, eff, out_rate);
+
+    if (req != DSEE_MODE_OFF) {
+        app_logf("player", "DSEE cfg: req=%s eff=%s active=%d codec=%s src=%dHz/%dch/%dkbps dec=%uHz out=%uHz bt=%d lv=%d reason=%s",
+                 dsee_stage_mode_name((dsee_mode_t)req),
+                 dsee_stage_mode_name(eff),
+                 active ? 1 : 0,
+                 codec[0] ? codec : "legacy",
+                 src_rate, src_ch, br / 1000,
+                 dec_rate, out_rate,
+                 actual_bt ? 1 : 0,
+                 dsee ? dsee_stage_level(dsee) : 16,
+                 reason ? reason : "?");
+    }
+    return true;
+}
+
+static void run_play_job(play_job_t *job, audio_out **out_ptr,
+                         dsee_stage_t *dsee, int32_t *dsee_out_buf)
 {
     bool is_podcast = strcmp(job->media_type, "podcast") == 0;
     bool is_radio = !is_podcast;
@@ -599,6 +744,7 @@ static void run_play_job(play_job_t *job, audio_out **out_ptr)
     bool pause_reopen_used = false;
     unsigned int runaway_reopens = 0;
     bool use_legacy_so = false;
+    int runtime_cap_mode = DSEE_MODE_HX_2X;
     int32_t samples[BLOCK_FRAMES * PCM_CHANNELS];
     uint64_t last_bp_save_ms = player_monotonic_ms();
 
@@ -710,7 +856,10 @@ static void run_play_job(play_job_t *job, audio_out **out_ptr)
                                           ? (unsigned int)finfo.src_rate
                                           : APP_AUDIO_RATE;
         reset_or_reopen_audio_out(out_ptr);
-        if (!ensure_audio_out(out_ptr, job->gen, preferred_rate)) {
+        player_pipeline_t pipe;
+        memset(&pipe, 0, sizeof(pipe));
+        if (!player_sync_output_pipeline(out_ptr, job->gen, fdec, &finfo, use_legacy_so,
+                                         preferred_rate, dsee, runtime_cap_mode, &pipe)) {
             if (fdec) ff_dec_close(fdec);
             else dec.close(handle);
             if (!job_cancelled(job->gen))
@@ -718,11 +867,7 @@ static void run_play_job(play_job_t *job, audio_out **out_ptr)
             return;
         }
         uint64_t t_after_out = player_monotonic_ms();
-        unsigned int out_rate = audio_out_get_rate(*out_ptr);
-        if (out_rate == 0)
-            out_rate = APP_AUDIO_RATE;
-        if (fdec)
-            ff_dec_set_output_rate(fdec, (int)out_rate);
+        unsigned int out_rate = pipe.out_rate;
 
         unsigned int empty_reads = 0;
         unsigned int bad_reads = 0;
@@ -731,21 +876,31 @@ static void run_play_job(play_job_t *job, audio_out **out_ptr)
         uint64_t pace_window_start_ms = 0;
         uint64_t pace_safe_frames = 0;
         unsigned int pace_recoveries = 0;
+        unsigned int overload_windows = 0;
         uint64_t win_dec_ms = 0;
         uint64_t win_max_dec_ms = 0;
         uint64_t win_wr_ms = 0;
         uint64_t win_max_wr_ms = 0;
+        uint64_t win_dsp_ms = 0;
+        uint64_t win_max_dsp_ms = 0;
         uint64_t health_start_ms = player_monotonic_ms();
         uint64_t health_dec_ms = 0;
         uint64_t health_max_dec_ms = 0;
         uint64_t health_wr_ms = 0;
         uint64_t health_max_wr_ms = 0;
+        uint64_t health_dsp_ms = 0;
+        uint64_t health_max_dsp_ms = 0;
+        unsigned int health_xruns = 0;
         uint64_t health_frames = 0;
         uint64_t last_slow_read_log_ms = 0;
         ff_dec_stats_t health_ff_prev;
+        ff_dec_stats_t pace_ff_prev;
         memset(&health_ff_prev, 0, sizeof(health_ff_prev));
-        if (fdec)
+        memset(&pace_ff_prev, 0, sizeof(pace_ff_prev));
+        if (fdec) {
             ff_dec_get_stats(fdec, &health_ff_prev);
+            pace_ff_prev = health_ff_prev;
+        }
         bool wrote_audio = false;
         bool need_reopen = false;
         bool finished = false;
@@ -799,6 +954,8 @@ static void run_play_job(play_job_t *job, audio_out **out_ptr)
                             base_ms = actual_ms;
                             played_frames = 0;
                             empty_reads = 0;
+                            if (dsee)
+                                dsee_stage_reset(dsee);
                             pthread_mutex_lock(&state_lock);
                             if (atomic_load(&active_gen) == job->gen)
                                 cur_pos_ms = base_ms;
@@ -855,7 +1012,8 @@ static void run_play_job(play_job_t *job, audio_out **out_ptr)
                 downloader_set_playback_active(true);
                 base_ms += (int64_t)((played_frames * 1000ULL) / out_rate);
                 played_frames = 0;
-                if (!ensure_audio_out(out_ptr, job->gen, preferred_rate)) {
+                if (!player_sync_output_pipeline(out_ptr, job->gen, fdec, &finfo, use_legacy_so,
+                                                 preferred_rate, dsee, runtime_cap_mode, &pipe)) {
                     if (fdec) ff_dec_close(fdec);
                     else dec.close(handle);
                     if (!job_cancelled(job->gen))
@@ -863,16 +1021,12 @@ static void run_play_job(play_job_t *job, audio_out **out_ptr)
                     downloader_set_playback_active(false);
                     return;
                 }
-                out_rate = audio_out_get_rate(*out_ptr);
-                if (out_rate == 0)
-                    out_rate = APP_AUDIO_RATE;
-                if (fdec)
-                    ff_dec_set_output_rate(fdec, (int)out_rate);
-                pace_warmup_frames = 0;
-                pace_window_frames = 0;
-                pace_window_start_ms = 0;
-                pace_safe_frames = played_frames;
-                win_dec_ms = win_max_dec_ms = win_wr_ms = win_max_wr_ms = 0;
+                out_rate = pipe.out_rate;
+                overload_windows = 0;
+                reset_pace_window(&pace_warmup_frames, &pace_window_frames, &pace_window_start_ms,
+                                  &pace_safe_frames, played_frames,
+                                  &win_dec_ms, &win_max_dec_ms, &win_wr_ms, &win_max_wr_ms,
+                                  &win_dsp_ms, &win_max_dsp_ms, fdec, &pace_ff_prev);
                 if (wrote_audio)
                     set_state(job->gen, PLAYER_PLAYING, NULL);
             }
@@ -881,23 +1035,41 @@ static void run_play_job(play_job_t *job, audio_out **out_ptr)
             if (*out_ptr && audio_out_get_version(*out_ptr) != audio_out_route_version()) {
                 base_ms += (int64_t)((played_frames * 1000ULL) / out_rate);
                 played_frames = 0;
-                if (!ensure_audio_out(out_ptr, job->gen, preferred_rate)) {
+                if (!player_sync_output_pipeline(out_ptr, job->gen, fdec, &finfo, use_legacy_so,
+                                                 preferred_rate, dsee, runtime_cap_mode, &pipe)) {
                     if (fdec) ff_dec_close(fdec);
                     else dec.close(handle);
                     if (!job_cancelled(job->gen))
                         set_state(job->gen, PLAYER_ERROR, "切换音频输出失败");
                     return;
                 }
-                out_rate = audio_out_get_rate(*out_ptr);
-                if (out_rate == 0)
-                    out_rate = APP_AUDIO_RATE;
-                if (fdec)
-                    ff_dec_set_output_rate(fdec, (int)out_rate);
-                pace_warmup_frames = 0;
-                pace_window_frames = 0;
-                pace_window_start_ms = 0;
-                pace_safe_frames = played_frames;
-                win_dec_ms = win_max_dec_ms = win_wr_ms = win_max_wr_ms = 0;
+                out_rate = pipe.out_rate;
+                overload_windows = 0;
+                reset_pace_window(&pace_warmup_frames, &pace_window_frames, &pace_window_start_ms,
+                                  &pace_safe_frames, played_frames,
+                                  &win_dec_ms, &win_max_dec_ms, &win_wr_ms, &win_max_wr_ms,
+                                  &win_dsp_ms, &win_max_dsp_ms, fdec, &pace_ff_prev);
+            }
+
+            /* Live DSEE mode toggle */
+            if (dsee && atomic_load(&dsee_req_mode) != pipe.applied_user_mode) {
+                base_ms += (int64_t)((played_frames * 1000ULL) / out_rate);
+                played_frames = 0;
+                runtime_cap_mode = DSEE_MODE_HX_2X;
+                overload_windows = 0;
+                if (!player_sync_output_pipeline(out_ptr, job->gen, fdec, &finfo, use_legacy_so,
+                                                 preferred_rate, dsee, runtime_cap_mode, &pipe)) {
+                    if (fdec) ff_dec_close(fdec);
+                    else dec.close(handle);
+                    if (!job_cancelled(job->gen))
+                        set_state(job->gen, PLAYER_ERROR, "切换音频输出失败");
+                    return;
+                }
+                out_rate = pipe.out_rate;
+                reset_pace_window(&pace_warmup_frames, &pace_window_frames, &pace_window_start_ms,
+                                  &pace_safe_frames, played_frames,
+                                  &win_dec_ms, &win_max_dec_ms, &win_wr_ms, &win_max_wr_ms,
+                                  &win_dsp_ms, &win_max_dsp_ms, fdec, &pace_ff_prev);
             }
 
             if (atomic_exchange(&seek_flag, false) && is_podcast) {
@@ -941,24 +1113,21 @@ static void run_play_job(play_job_t *job, audio_out **out_ptr)
                 base_ms = new_base_ms;
                 played_frames = 0;
                 empty_reads = 0;
-                pace_warmup_frames = 0;
-                pace_window_frames = 0;
-                pace_window_start_ms = 0;
-                pace_safe_frames = 0;
-                win_dec_ms = win_max_dec_ms = win_wr_ms = win_max_wr_ms = 0;
+                overload_windows = 0;
                 reset_or_reopen_audio_out(out_ptr);
-                if (!ensure_audio_out(out_ptr, job->gen, preferred_rate)) {
+                if (!player_sync_output_pipeline(out_ptr, job->gen, fdec, &finfo, use_legacy_so,
+                                                 preferred_rate, dsee, runtime_cap_mode, &pipe)) {
                     if (fdec) ff_dec_close(fdec);
                     else dec.close(handle);
                     if (!job_cancelled(job->gen))
                         set_state(job->gen, PLAYER_ERROR, "恢复音频输出失败");
                     return;
                 }
-                out_rate = audio_out_get_rate(*out_ptr);
-                if (out_rate == 0)
-                    out_rate = APP_AUDIO_RATE;
-                if (fdec)
-                    ff_dec_set_output_rate(fdec, (int)out_rate);
+                out_rate = pipe.out_rate;
+                reset_pace_window(&pace_warmup_frames, &pace_window_frames, &pace_window_start_ms,
+                                  &pace_safe_frames, 0,
+                                  &win_dec_ms, &win_max_dec_ms, &win_wr_ms, &win_max_wr_ms,
+                                  &win_dsp_ms, &win_max_dsp_ms, fdec, &pace_ff_prev);
                 pthread_mutex_lock(&state_lock);
                 if (atomic_load(&active_gen) == job->gen)
                     cur_pos_ms = base_ms;
@@ -1034,6 +1203,20 @@ static void run_play_job(play_job_t *job, audio_out **out_ptr)
                         need_reopen = true;
                         break;
                     }
+                    if (dsee && dsee_out_buf && pipe.dsee_active && *out_ptr) {
+                        unsigned int flush_frames = 0;
+                        if (dsee_stage_flush(dsee, dsee_out_buf, DSEE_STAGE_OUT_MAX_FRAMES, &flush_frames) == 0 &&
+                            flush_frames > 0) {
+                            player_abort_ctx_t fctx = {
+                                .gen = job->gen,
+                                .route_ver = audio_out_get_version(*out_ptr),
+                            };
+                            (void)audio_out_write_ex(*out_ptr, dsee_out_buf, flush_frames,
+                                                     player_job_abort_cb, &fctx);
+                            played_frames += flush_frames;
+                            health_frames += flush_frames;
+                        }
+                    }
                     if (*out_ptr)
                         (void)audio_out_drain(*out_ptr);
                     finished = true;
@@ -1074,12 +1257,63 @@ static void run_play_job(play_job_t *job, audio_out **out_ptr)
             }
 
             unsigned int frames = (unsigned int)(bytes / frame_bytes);
+            const int32_t *write_pcm = samples;
+            unsigned int out_frames = frames;
+            if (dsee && dsee_out_buf && pipe.dsee_active) {
+                uint64_t t_dsp0 = player_monotonic_ms();
+                unsigned int dout = 0;
+                int drc = dsee_stage_process(dsee, samples, frames, dsee_out_buf,
+                                             DSEE_STAGE_OUT_MAX_FRAMES, &dout);
+                uint64_t t_dsp1 = player_monotonic_ms();
+                uint64_t dt_dsp = t_dsp1 >= t_dsp0 ? t_dsp1 - t_dsp0 : 0;
+                win_dsp_ms += dt_dsp;
+                if (dt_dsp > win_max_dsp_ms)
+                    win_max_dsp_ms = dt_dsp;
+                health_dsp_ms += dt_dsp;
+                if (dt_dsp > health_max_dsp_ms)
+                    health_max_dsp_ms = dt_dsp;
+                if (drc != 0) {
+                    if (pipe.eff_mode == DSEE_MODE_HX_2X) {
+                        app_logf("player", "DSEE proc err=%d, step down 2x->f76", drc);
+                        runtime_cap_mode = DSEE_MODE_F76;
+                        overload_windows = 0;
+                        base_ms += (int64_t)((played_frames * 1000ULL) / out_rate);
+                        played_frames = 0;
+                        if (!player_sync_output_pipeline(out_ptr, job->gen, fdec, &finfo, use_legacy_so,
+                                                         preferred_rate, dsee, runtime_cap_mode, &pipe)) {
+                            set_state(job->gen, PLAYER_ERROR, "切换音频输出失败");
+                            break;
+                        }
+                        out_rate = pipe.out_rate;
+                        reset_pace_window(&pace_warmup_frames, &pace_window_frames, &pace_window_start_ms,
+                                          &pace_safe_frames, played_frames,
+                                          &win_dec_ms, &win_max_dec_ms, &win_wr_ms, &win_max_wr_ms,
+                                          &win_dsp_ms, &win_max_dsp_ms, fdec, &pace_ff_prev);
+                        continue;
+                    }
+                    app_logf("player", "DSEE proc err=%d, forcing bypass", drc);
+                    dsee_stage_force_bypass(dsee, "proc_err");
+                    pipe.dsee_active = false;
+                    pipe.eff_mode = DSEE_MODE_OFF;
+                    publish_dsee_state(job->gen, false, DSEE_MODE_OFF, out_rate);
+                    if (pipe.dec_rate != pipe.out_rate)
+                        continue;
+                } else {
+                    if (dout == 0) {
+                        empty_reads = 0;
+                        bad_reads = 0;
+                        continue;
+                    }
+                    write_pcm = dsee_out_buf;
+                    out_frames = dout;
+                }
+            }
             player_abort_ctx_t wctx = {
                 .gen = job->gen,
                 .route_ver = audio_out_get_version(*out_ptr),
             };
             uint64_t t_wr0 = player_monotonic_ms();
-            int wr_ret = audio_out_write_ex(*out_ptr, samples, frames, player_job_abort_cb, &wctx);
+            int wr_ret = audio_out_write_ex(*out_ptr, write_pcm, out_frames, player_job_abort_cb, &wctx);
             uint64_t t_wr1 = player_monotonic_ms();
             uint64_t dt_wr = t_wr1 >= t_wr0 ? t_wr1 - t_wr0 : 0;
             win_wr_ms += dt_wr;
@@ -1094,30 +1328,28 @@ static void run_play_job(play_job_t *job, audio_out **out_ptr)
                 continue;
             if (wr_ret != 0) {
                 bool was_bt = audio_out_is_bluetooth(*out_ptr);
+                unsigned int prev_out_rate = out_rate;
                 app_logf("player", "Write error (bt=%d), reopening output", was_bt ? 1 : 0);
                 audio_out_close(*out_ptr);
                 *out_ptr = NULL;
                 if (was_bt) {
                     wireless_request_bt_check();
-                    if (ensure_audio_out(out_ptr, job->gen, preferred_rate)) {
+                    if (player_sync_output_pipeline(out_ptr, job->gen, fdec, &finfo, use_legacy_so,
+                                                    preferred_rate, dsee, runtime_cap_mode, &pipe)) {
                         if (!audio_out_is_bluetooth(*out_ptr)) {
                             wireless_notify_bt_audio_lost();
                             audio_out_sync_version(*out_ptr);
                         }
-                        out_rate = audio_out_get_rate(*out_ptr);
-                        if (out_rate == 0)
-                            out_rate = APP_AUDIO_RATE;
-                        if (fdec)
-                            ff_dec_set_output_rate(fdec, (int)out_rate);
+                        out_rate = pipe.out_rate;
+                        reset_pace_window(&pace_warmup_frames, &pace_window_frames, &pace_window_start_ms,
+                                          &pace_safe_frames, played_frames,
+                                          &win_dec_ms, &win_max_dec_ms, &win_wr_ms, &win_max_wr_ms,
+                                          &win_dsp_ms, &win_max_dsp_ms, fdec, &pace_ff_prev);
+                        if (pipe.out_rate != prev_out_rate)
+                            continue;
                         wctx.route_ver = audio_out_get_version(*out_ptr);
-                        if (audio_out_write_ex(*out_ptr, samples, frames, player_job_abort_cb, &wctx) == 0) {
-                            pace_warmup_frames = 0;
-                            pace_window_frames = 0;
-                            pace_window_start_ms = 0;
-                            pace_safe_frames = played_frames;
-                            win_dec_ms = win_max_dec_ms = win_wr_ms = win_max_wr_ms = 0;
+                        if (audio_out_write_ex(*out_ptr, write_pcm, out_frames, player_job_abort_cb, &wctx) == 0)
                             goto written_ok;
-                        }
                     }
                     if (audio_out_bluetooth_active()) {
                         set_state(job->gen, PLAYER_ERROR, "蓝牙音频输出中断");
@@ -1130,21 +1362,18 @@ static void run_play_job(play_job_t *job, audio_out **out_ptr)
                         (void)app_apply_volume(app.audio, app_get_local_volume());
                         (void)app_dac_set_mute(false);
                     }
-                    if (ensure_audio_out(out_ptr, job->gen, preferred_rate)) {
-                        out_rate = audio_out_get_rate(*out_ptr);
-                        if (out_rate == 0)
-                            out_rate = APP_AUDIO_RATE;
-                        if (fdec)
-                            ff_dec_set_output_rate(fdec, (int)out_rate);
+                    if (player_sync_output_pipeline(out_ptr, job->gen, fdec, &finfo, use_legacy_so,
+                                                    preferred_rate, dsee, runtime_cap_mode, &pipe)) {
+                        out_rate = pipe.out_rate;
+                        reset_pace_window(&pace_warmup_frames, &pace_window_frames, &pace_window_start_ms,
+                                          &pace_safe_frames, played_frames,
+                                          &win_dec_ms, &win_max_dec_ms, &win_wr_ms, &win_max_wr_ms,
+                                          &win_dsp_ms, &win_max_dsp_ms, fdec, &pace_ff_prev);
+                        if (pipe.out_rate != prev_out_rate)
+                            continue;
                         wctx.route_ver = audio_out_get_version(*out_ptr);
-                        if (audio_out_write_ex(*out_ptr, samples, frames, player_job_abort_cb, &wctx) == 0) {
-                            pace_warmup_frames = 0;
-                            pace_window_frames = 0;
-                            pace_window_start_ms = 0;
-                            pace_safe_frames = played_frames;
-                            win_dec_ms = win_max_dec_ms = win_wr_ms = win_max_wr_ms = 0;
+                        if (audio_out_write_ex(*out_ptr, write_pcm, out_frames, player_job_abort_cb, &wctx) == 0)
                             goto written_ok;
-                        }
                     }
                 }
                 set_state(job->gen, PLAYER_ERROR, "音频输出失败");
@@ -1153,8 +1382,8 @@ static void run_play_job(play_job_t *job, audio_out **out_ptr)
 written_ok:
             empty_reads = 0;
             bad_reads = 0;
-            played_frames += frames;
-            health_frames += frames;
+            played_frames += out_frames;
+            health_frames += out_frames;
             uint64_t ten_sec_frames = (uint64_t)out_rate * 10ULL;
             if (is_radio && radio_reopens > 0 && played_frames >= ten_sec_frames) {
                 radio_reopens = 0;
@@ -1165,17 +1394,20 @@ written_ok:
             unsigned int pace_warmup_target = out_rate / 2U;
             unsigned int pace_window_target = out_rate * 2U;
             if (pace_warmup_frames < pace_warmup_target) {
-                pace_warmup_frames += frames;
+                pace_warmup_frames += out_frames;
                 if (pace_warmup_frames >= pace_warmup_target) {
                     pace_window_start_ms = player_monotonic_ms();
                     pace_window_frames = 0;
                     pace_safe_frames = played_frames;
                     win_dec_ms = win_max_dec_ms = win_wr_ms = win_max_wr_ms = 0;
+                    win_dsp_ms = win_max_dsp_ms = 0;
+                    if (fdec)
+                        ff_dec_get_stats(fdec, &pace_ff_prev);
                     audio_out_stats_t dummy;
                     audio_out_get_and_reset_stats(*out_ptr, &dummy);
                 }
             } else {
-                pace_window_frames += frames;
+                pace_window_frames += out_frames;
                 if (pace_window_frames >= pace_window_target) {
                     uint64_t now_ms = player_monotonic_ms();
                     uint64_t elapsed_ms = now_ms >= pace_window_start_ms ? now_ms - pace_window_start_ms : 0;
@@ -1183,11 +1415,13 @@ written_ok:
                         bool is_bt = audio_out_is_bluetooth(*out_ptr);
                         audio_out_stats_t st;
                         audio_out_get_and_reset_stats(*out_ptr, &st);
+                        health_xruns += st.xrun_recoveries;
                         played_frames = pace_safe_frames;
                         int64_t safe_ms = base_ms + (int64_t)((played_frames * 1000ULL) / out_rate);
-                        app_logf("player", "Audio runaway detected: %u frames in %llu ms (bt=%d), dec=%llums(max=%llu) wr=%llums(max=%llu) calls=%u zero=%u pos=%u xruns=%u alsa_st=%d avail=%ld delay=%ld appl=%lu hw=%lu, recovery=%u, safe_ms=%lld",
+                        app_logf("player", "Audio runaway detected: %u frames in %llu ms (bt=%d), dec=%llums(max=%llu) dsp=%llums(max=%llu) wr=%llums(max=%llu) calls=%u zero=%u pos=%u xruns=%u alsa_st=%d avail=%ld delay=%ld appl=%lu hw=%lu, recovery=%u, safe_ms=%lld",
                                  pace_window_frames, (unsigned long long)elapsed_ms, is_bt ? 1 : 0,
                                  (unsigned long long)win_dec_ms, (unsigned long long)win_max_dec_ms,
+                                 (unsigned long long)win_dsp_ms, (unsigned long long)win_max_dsp_ms,
                                  (unsigned long long)win_wr_ms, (unsigned long long)win_max_wr_ms,
                                  st.write_calls, st.zero_returns, st.pos_returns, st.xrun_recoveries,
                                  st.alsa_state, st.alsa_avail, st.alsa_delay, st.alsa_appl, st.alsa_hw,
@@ -1207,19 +1441,16 @@ written_ok:
                             (void)app_dac_set_mute(false);
                         }
                         if (++pace_recoveries == 1) {
-                            if (!ensure_audio_out(out_ptr, job->gen, preferred_rate)) {
+                            if (!player_sync_output_pipeline(out_ptr, job->gen, fdec, &finfo, use_legacy_so,
+                                                             preferred_rate, dsee, runtime_cap_mode, &pipe)) {
                                 set_state(job->gen, PLAYER_ERROR, "音频输出恢复失败");
                                 break;
                             }
-                            out_rate = audio_out_get_rate(*out_ptr);
-                            if (out_rate == 0)
-                                out_rate = APP_AUDIO_RATE;
-                            if (fdec)
-                                ff_dec_set_output_rate(fdec, (int)out_rate);
-                            pace_warmup_frames = 0;
-                            pace_window_frames = 0;
-                            pace_window_start_ms = 0;
-                            win_dec_ms = win_max_dec_ms = win_wr_ms = win_max_wr_ms = 0;
+                            out_rate = pipe.out_rate;
+                            reset_pace_window(&pace_warmup_frames, &pace_window_frames, &pace_window_start_ms,
+                                              &pace_safe_frames, played_frames,
+                                              &win_dec_ms, &win_max_dec_ms, &win_wr_ms, &win_max_wr_ms,
+                                              &win_dsp_ms, &win_max_dsp_ms, fdec, &pace_ff_prev);
                             continue;
                         } else if (runaway_reopens < 1) {
                             runaway_reopens++;
@@ -1232,13 +1463,78 @@ written_ok:
                         }
                     } else {
                         pace_recoveries = 0;
+                        audio_out_stats_t pst;
+                        audio_out_get_and_reset_stats(*out_ptr, &pst);
+                        health_xruns += pst.xrun_recoveries;
+                        uint64_t pure_cpu_ms = win_dsp_ms;
+                        if (fdec) {
+                            ff_dec_stats_t fcur;
+                            ff_dec_get_stats(fdec, &fcur);
+                            uint64_t ddm = fcur.demux_time_us >= pace_ff_prev.demux_time_us
+                                               ? fcur.demux_time_us - pace_ff_prev.demux_time_us
+                                               : 0;
+                            uint64_t ddc = fcur.decode_time_us >= pace_ff_prev.decode_time_us
+                                               ? fcur.decode_time_us - pace_ff_prev.decode_time_us
+                                               : 0;
+                            uint64_t dsw = fcur.swr_time_us >= pace_ff_prev.swr_time_us
+                                               ? fcur.swr_time_us - pace_ff_prev.swr_time_us
+                                               : 0;
+                            pure_cpu_ms += (ddm + ddc + dsw) / 1000ULL;
+                            pace_ff_prev = fcur;
+                        }
+                        bool cpu_hot = pipe.dsee_active && (elapsed_ms > 0) &&
+                                       (pure_cpu_ms > (elapsed_ms * 3ULL) / 4ULL);
+                        if (cpu_hot)
+                            overload_windows++;
+                        else
+                            overload_windows = 0;
+
+                        if (dsee && pipe.dsee_active &&
+                            (overload_windows >= 2U || pst.xrun_recoveries > 0)) {
+                            const char *why = (pst.xrun_recoveries > 0) ? "xrun_guard" : "cpu_overload";
+                            if (pipe.eff_mode == DSEE_MODE_HX_2X) {
+                                app_logf("player", "DSEE step down 2x->f76 (%s: cpu=%llums/%llums dsp=%llums xruns=%u)",
+                                         why, (unsigned long long)pure_cpu_ms,
+                                         (unsigned long long)elapsed_ms,
+                                         (unsigned long long)win_dsp_ms,
+                                         pst.xrun_recoveries);
+                                runtime_cap_mode = DSEE_MODE_F76;
+                                overload_windows = 0;
+                                base_ms += (int64_t)((played_frames * 1000ULL) / out_rate);
+                                played_frames = 0;
+                                if (!player_sync_output_pipeline(out_ptr, job->gen, fdec, &finfo, use_legacy_so,
+                                                                 preferred_rate, dsee, runtime_cap_mode, &pipe)) {
+                                    set_state(job->gen, PLAYER_ERROR, "切换音频输出失败");
+                                    break;
+                                }
+                                out_rate = pipe.out_rate;
+                                reset_pace_window(&pace_warmup_frames, &pace_window_frames, &pace_window_start_ms,
+                                                  &pace_safe_frames, played_frames,
+                                                  &win_dec_ms, &win_max_dec_ms, &win_wr_ms, &win_max_wr_ms,
+                                                  &win_dsp_ms, &win_max_dsp_ms, fdec, &pace_ff_prev);
+                                continue;
+                            }
+                            app_logf("player", "DSEE force bypass (%s: cpu=%llums/%llums dsp=%llums xruns=%u)",
+                                     why, (unsigned long long)pure_cpu_ms,
+                                     (unsigned long long)elapsed_ms,
+                                     (unsigned long long)win_dsp_ms,
+                                     pst.xrun_recoveries);
+                            dsee_stage_force_bypass(dsee, why);
+                            overload_windows = 0;
+                            pipe.dsee_active = false;
+                            pipe.eff_mode = DSEE_MODE_OFF;
+                            publish_dsee_state(job->gen, false, DSEE_MODE_OFF, out_rate);
+                        }
+
                         pace_window_start_ms = now_ms;
                         pace_window_frames = 0;
                         pace_safe_frames = played_frames;
                         win_dec_ms = win_max_dec_ms = win_wr_ms = win_max_wr_ms = 0;
+                        win_dsp_ms = win_max_dsp_ms = 0;
                         if (now_ms >= health_start_ms + 30000ULL) {
                             audio_out_stats_t hst;
                             audio_out_get_and_reset_stats(*out_ptr, &hst);
+                            health_xruns += hst.xrun_recoveries;
                             if (fdec) {
                                 ff_dec_stats_t fnow;
                                 ff_dec_get_stats(fdec, &fnow);
@@ -1248,35 +1544,43 @@ written_ok:
                                 uint64_t dsw = (fnow.swr_time_us - health_ff_prev.swr_time_us) / 1000ULL;
                                 uint64_t derr = fnow.decode_errors - health_ff_prev.decode_errors;
                                 health_ff_prev = fnow;
-                                if (derr > 0 || hst.xrun_recoveries > 0) {
-                                    app_logf("player", "Health (%llus) engine=ffdec(%s) frames=%llu io=%llums demux=%llums dec=%llums(max=%llu) swr=%llums wr=%llums(max=%llu) errs=%llu xruns=%u rss=%uKB",
+                                if (derr > 0 || health_xruns > 0 || pipe.dsee_active) {
+                                    app_logf("player", "Health (%llus) engine=ffdec(%s) out=%uHz frames=%llu io=%llums demux=%llums dec=%llums(max=%llu) swr=%llums dsp=%llums(max=%llu) wr=%llums(max=%llu) errs=%llu xruns=%u dsee=%d/%s rss=%uKB",
                                              (unsigned long long)((now_ms - health_start_ms) / 1000ULL),
                                              fnow.codec,
+                                             out_rate,
                                              (unsigned long long)health_frames,
                                              (unsigned long long)dio,
                                              (unsigned long long)ddm,
                                              (unsigned long long)ddc,
                                              (unsigned long long)health_max_dec_ms,
                                              (unsigned long long)dsw,
+                                             (unsigned long long)health_dsp_ms,
+                                             (unsigned long long)health_max_dsp_ms,
                                              (unsigned long long)health_wr_ms,
                                              (unsigned long long)health_max_wr_ms,
                                              (unsigned long long)derr,
-                                             hst.xrun_recoveries,
+                                             health_xruns,
+                                             pipe.dsee_active ? 1 : 0,
+                                             dsee_stage_mode_name(pipe.eff_mode),
                                              player_read_rss_kb());
                                 }
-                            } else if (hst.xrun_recoveries > 0) {
-                                app_logf("player", "Health (%llus) engine=fiio_so frames=%llu dec=%llums(max=%llu) wr=%llums(max=%llu) calls=%u zero=%u pos=%u xruns=%u alsa_st=%d delay=%ld rss=%uKB",
+                            } else if (health_xruns > 0) {
+                                app_logf("player", "Health (%llus) engine=fiio_so out=%uHz frames=%llu dec=%llums(max=%llu) wr=%llums(max=%llu) calls=%u zero=%u pos=%u xruns=%u alsa_st=%d delay=%ld rss=%uKB",
                                          (unsigned long long)((now_ms - health_start_ms) / 1000ULL),
+                                         out_rate,
                                          (unsigned long long)health_frames,
                                          (unsigned long long)health_dec_ms, (unsigned long long)health_max_dec_ms,
                                          (unsigned long long)health_wr_ms, (unsigned long long)health_max_wr_ms,
-                                         hst.write_calls, hst.zero_returns, hst.pos_returns, hst.xrun_recoveries,
+                                         pst.write_calls, pst.zero_returns, pst.pos_returns, health_xruns,
                                          hst.alsa_state, hst.alsa_delay,
                                          player_read_rss_kb());
                             }
                             health_start_ms = now_ms;
                             health_dec_ms = health_max_dec_ms = 0;
                             health_wr_ms = health_max_wr_ms = 0;
+                            health_dsp_ms = health_max_dsp_ms = 0;
+                            health_xruns = 0;
                             health_frames = 0;
                         }
                     }
@@ -1287,9 +1591,12 @@ written_ok:
                 uint64_t first_now = player_monotonic_ms();
                 uint64_t open_to_sound = first_now - job_open_ms;
                 set_state(job->gen, PLAYER_PLAYING, NULL);
-                app_logf("player", "First audio playing (gen=%u, engine=%s, bt=%d, open_to_sound=%llums)",
+                app_logf("player", "First audio playing (gen=%u, engine=%s, bt=%d, out=%uHz, dsee=%d/%s, open_to_sound=%llums)",
                          job->gen, fdec ? ff_dec_codec_name(fdec) : "fiio_so",
                          audio_out_is_bluetooth(*out_ptr) ? 1 : 0,
+                         out_rate,
+                         pipe.dsee_active ? 1 : 0,
+                         dsee_stage_mode_name(pipe.eff_mode),
                          (unsigned long long)open_to_sound);
                 if (open_to_sound >= 5000ULL) {
                     app_logf("player", "Slow open breakdown (open=%llums, seek=%llums, out=%llums, first_pcm=%llums)",
@@ -1349,6 +1656,15 @@ static void *play_worker_main(void *arg)
 {
     (void)arg;
     audio_out *shared_out = NULL;
+    dsee_stage_t *shared_dsee = dsee_stage_create();
+    int32_t *dsee_out_buf = malloc(DSEE_STAGE_OUT_MAX_FRAMES * PCM_CHANNELS * sizeof(int32_t));
+    if (!shared_dsee || !dsee_out_buf) {
+        app_logf("player", "DSEE stage init failed (disabled)");
+        dsee_stage_destroy(shared_dsee);
+        shared_dsee = NULL;
+        free(dsee_out_buf);
+        dsee_out_buf = NULL;
+    }
 
     for (;;) {
         play_job_t *job = NULL;
@@ -1389,10 +1705,13 @@ static void *play_worker_main(void *arg)
         if (!job)
             continue;
         if (job->gen == atomic_load(&active_gen) && !atomic_load(&shutdown_flag)) {
-            run_play_job(job, &shared_out);
+            run_play_job(job, &shared_out, shared_dsee, dsee_out_buf);
             downloader_set_playback_active(false);
             if (atomic_load(&active_gen) == job->gen) {
                 pthread_mutex_lock(&state_lock);
+                cur_dsee_active = false;
+                cur_dsee_eff_mode = DSEE_MODE_OFF;
+                cur_out_rate = 0;
                 if (cur_state == PLAYER_CONNECTING || (atomic_load(&stop_flag) && cur_state != PLAYER_FINISHED))
                     cur_state = PLAYER_STOPPED;
                 pthread_mutex_unlock(&state_lock);
@@ -1405,6 +1724,8 @@ static void *play_worker_main(void *arg)
         audio_out_close(shared_out);
         shared_out = NULL;
     }
+    dsee_stage_destroy(shared_dsee);
+    free(dsee_out_buf);
     atomic_store(&worker_exited, true);
     return NULL;
 }
@@ -1465,6 +1786,9 @@ int player_play(const char *play_url, const char *orig_url,
     cur_error[0] = '\0';
     cur_dur_sec = job->dur_sec;
     cur_pos_ms = (int64_t)job->resume_sec * 1000;
+    cur_dsee_active = false;
+    cur_dsee_eff_mode = DSEE_MODE_OFF;
+    cur_out_rate = 0;
     pthread_mutex_unlock(&state_lock);
 
     pthread_cond_signal(&job_cond);
@@ -1486,6 +1810,9 @@ void player_request_stop(void)
     pthread_mutex_lock(&state_lock);
     cur_state = PLAYER_STOPPED;
     cur_pos_ms = 0;
+    cur_dsee_active = false;
+    cur_dsee_eff_mode = DSEE_MODE_OFF;
+    cur_out_rate = 0;
     pthread_mutex_unlock(&state_lock);
     pthread_cond_signal(&job_cond);
     pthread_mutex_unlock(&job_lock);
@@ -1532,6 +1859,16 @@ void player_seek_relative(int delta_sec)
     player_request_seek(next);
 }
 
+void player_set_dsee_mode(int mode)
+{
+    atomic_store(&dsee_req_mode, dsee_stage_clamp_mode(mode));
+}
+
+int player_get_dsee_mode(void)
+{
+    return atomic_load(&dsee_req_mode);
+}
+
 void player_get_snapshot(player_snapshot_t *out)
 {
     if (!out)
@@ -1542,6 +1879,9 @@ void player_get_snapshot(player_snapshot_t *out)
     out->pos_sec = (int)(cur_pos_ms / 1000);
     out->dur_sec = cur_dur_sec;
     out->bt_active = cur_bt_active || audio_out_bluetooth_active();
+    out->dsee_active = cur_dsee_active;
+    out->dsee_eff_mode = cur_dsee_eff_mode;
+    out->out_rate = cur_out_rate;
     snprintf(out->media_type, sizeof(out->media_type), "%s", cur_type);
     snprintf(out->title, sizeof(out->title), "%s", cur_title);
     snprintf(out->subtitle, sizeof(out->subtitle), "%s", cur_subtitle);
