@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "app.h"
@@ -12,7 +13,20 @@
 #include "screen_control.h"
 #include "ui.h"
 
+#define X2000_KEY_POWER_DOUBLE 259U
+#define X2000_KEY_POWER_LONG   264U
+#define X2000_KEY_POWER_SHORT  265U
+#define POWER_TOGGLE_DEBOUNCE_MS 250U
+
 static int key_fd = -1;
+static uint32_t last_power_toggle_ms;
+
+static uint32_t mono_ms(void)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint32_t)((uint64_t)now.tv_sec * 1000ULL + (uint64_t)now.tv_nsec / 1000000ULL);
+}
 
 static void adjust_volume(int delta)
 {
@@ -68,8 +82,21 @@ void key_input_poll(void)
         disc_hw_key key = disc_hw_key_from_code(code);
         switch (key) {
         case DISC_HW_KEY_POWER:
-            if (value == 1)
-                screen_control_toggle();
+            if (value == 1) {
+                if (code == X2000_KEY_POWER_LONG) {
+                    app_logf_sync("keys", "Power key long-press (code=%u) -> direct poweroff", code);
+                    app.poweroff_requested = true;
+                    app_request_exit();
+                    return;
+                } else {
+                    uint32_t now = mono_ms();
+                    if (last_power_toggle_ms == 0U ||
+                        (uint32_t)(now - last_power_toggle_ms) >= POWER_TOGGLE_DEBOUNCE_MS) {
+                        last_power_toggle_ms = now;
+                        screen_control_toggle();
+                    }
+                }
+            }
             break;
         case DISC_HW_KEY_PLAY:
             if (value == 1)

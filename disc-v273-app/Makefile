@@ -38,6 +38,7 @@ PACKAGE_DIR := build/tfcard/apps/podcast_radio
 OBJECTS := build/main.o build/app.o build/audio_out.o build/stream_io.o build/ff_dec.o \
            build/dyn_libs.o build/util.o build/store.o build/rss_sync.o build/downloader.o \
            build/mp3_seek.o build/hls_demux.o build/radio_relay.o \
+           build/pinyin_ime.o build/pod_discover.o build/discover_ui.o \
            build/player.o build/backend.o \
            build/wireless.o build/ui.o build/key_input.o \
            build/screen_control.o build/status_bar.o build/fbdev.o build/evdev.o
@@ -88,6 +89,9 @@ test-host: | build
 		$(HOST_LDFLAGS) -o build/test_mp3_hls
 	$(HOST_CC) $(HOST_CFLAGS) tests/test_downloader.c tests/test_stub_log.c \
 		downloader.c store.c dyn_libs.c util.c $(HOST_LDFLAGS) -o build/test_downloader
+	$(HOST_CC) $(HOST_CFLAGS) tests/test_discover_pinyin.c tests/test_stub_log.c \
+		pinyin_ime.c pod_discover.c rss_sync.c store.c dyn_libs.c util.c \
+		$(HOST_LDFLAGS) -o build/test_discover_pinyin
 	python3 tests/run_host_tests.py build
 
 clean:

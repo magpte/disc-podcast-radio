@@ -290,7 +290,6 @@ static bool ff_dec_load_once(void)
     (void)ff.avformat_network_init();
     ff_load_state = 1;
     pthread_mutex_unlock(&ff_load_lock);
-    app_logf("ffdec", "Loaded firmware FFmpeg 4.2.2 libraries (avformat/avcodec/swresample/avutil)");
     return true;
 
 fail:
@@ -455,6 +454,7 @@ ff_dec_status_t ff_dec_open_io(ff_dec_t **out, stream_io_t *io, const char *hint
     if (is_live) {
         (void)ff.av_dict_set(&opts, "probesize", "32768", 0);
         (void)ff.av_dict_set(&opts, "analyzeduration", "500000", 0);
+        (void)ff.av_dict_set(&opts, "max_index_size", "0", 0);
     } else {
         (void)ff.av_dict_set(&opts, "probesize", "262144", 0);
         (void)ff.av_dict_set(&opts, "analyzeduration", "2000000", 0);
@@ -561,13 +561,7 @@ ff_dec_status_t ff_dec_open_io(ff_dec_t **out, stream_io_t *io, const char *hint
         info->total_bytes = dec->total_bytes;
     }
 
-    app_logf("ffdec", "OPEN ok codec=%s src=%dHz/%dch/fmt=%d->%dHz dur=%ds seekable=%d avio=stream_io connect=%llums probe=%llums total=%llums url=%s",
-             dec->codec_name, dec->src_rate, dec->src_channels, dec->src_fmt, dec->dst_rate,
-             dec->duration_sec, dec->seekable ? 1 : 0,
-             (unsigned long long)dec->open_connect_ms,
-             (unsigned long long)dec->open_probe_ms,
-             (unsigned long long)total_ms, dec->url);
-
+    (void)total_ms;
     *out = dec;
     return FFDEC_OK;
 }
@@ -637,8 +631,6 @@ static bool ensure_swr(ff_dec_t *dec, int sr, int ch, int64_t layout, int fmt)
     dec->src_channels = ch;
     dec->src_layout = layout;
     dec->src_fmt = fmt;
-    app_logf("ffdec", "Swr configured: %dHz/%dch/fmt=%d -> %dHz/2ch/S32 (%s)",
-             sr, ch, fmt, dst_rate, (sr == dst_rate) ? "passthrough" : "resample");
     return true;
 }
 
@@ -848,9 +840,11 @@ ff_dec_status_t ff_dec_seek(ff_dec_t *dec, int64_t target_ms, int64_t *actual_ms
     if (ret < 0 && !ff_aborted(dec))
         ret = ff.avformat_seek_file(dec->fmt_ctx, dec->stream_idx, 0, ts, ts, AVSEEK_FLAG_BACKWARD);
 
-    app_logf("ffdec", "SEEK target=%lldms ts=%lld ret=%d elapsed=%llums",
-             (long long)target_ms, (long long)ts, ret,
-             (unsigned long long)(ff_mono_ms() - t0));
+    if (ret < 0 && !ff_aborted(dec)) {
+        app_logf("ffdec", "SEEK failed target=%lldms ts=%lld ret=%d elapsed=%llums",
+                 (long long)target_ms, (long long)ts, ret,
+                 (unsigned long long)(ff_mono_ms() - t0));
+    }
 
     if (ff_aborted(dec) || ret == AVERROR_EXIT)
         return FFDEC_ABORTED;
@@ -910,18 +904,14 @@ void ff_dec_close(ff_dec_t *dec)
     if (dec->fmt_ctx && dec->dec_ctx) {
         ff_dec_stats_t st;
         ff_dec_get_stats(dec, &st);
-        app_logf("ffdec", "CLOSE codec=%s pkts=%llu frames=%llu pcm=%llu bytes=%llu io=%llums demux=%llums dec=%llums swr=%llums errs=%llu stalls=%u reopens=%u",
-                 st.codec,
-                 (unsigned long long)st.packets_read,
-                 (unsigned long long)st.frames_decoded,
-                 (unsigned long long)st.pcm_frames_out,
-                 (unsigned long long)st.bytes_read,
-                 (unsigned long long)(st.io_time_us / 1000ULL),
-                 (unsigned long long)(st.demux_time_us / 1000ULL),
-                 (unsigned long long)(st.decode_time_us / 1000ULL),
-                 (unsigned long long)(st.swr_time_us / 1000ULL),
-                 (unsigned long long)st.decode_errors,
-                 st.io_stalls, st.http_reopens);
+        if (st.decode_errors > 0 || st.io_stalls > 0 || st.http_reopens > 0) {
+            app_logf("ffdec", "CLOSE codec=%s errs=%llu stalls=%u reopens=%u pkts=%llu frames=%llu",
+                     st.codec,
+                     (unsigned long long)st.decode_errors,
+                     st.io_stalls, st.http_reopens,
+                     (unsigned long long)st.packets_read,
+                     (unsigned long long)st.frames_decoded);
+        }
     }
     if (dec->frame)
         ff.av_frame_free(&dec->frame);

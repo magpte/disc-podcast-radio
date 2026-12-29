@@ -14,6 +14,7 @@ typedef enum {
 
 typedef struct {
     player_state_t state;
+    unsigned int gen;
     int pos_sec;
     int dur_sec;
     bool bt_active;

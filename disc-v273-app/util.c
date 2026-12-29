@@ -591,6 +591,38 @@ void util_url_decode(const char *in, size_t in_len, char *out, size_t out_sz)
     out[wi] = '\0';
 }
 
+bool util_url_encode(const char *in, char *out, size_t out_sz)
+{
+    static const char k_hex[] = "0123456789ABCDEF";
+    if (!in || !out || out_sz == 0)
+        return false;
+    size_t wi = 0;
+    for (const unsigned char *p = (const unsigned char *)in; *p; ++p) {
+        unsigned char c = *p;
+        bool unreserved = (c >= 'A' && c <= 'Z') ||
+                          (c >= 'a' && c <= 'z') ||
+                          (c >= '0' && c <= '9') ||
+                          c == '-' || c == '_' || c == '.' || c == '~';
+        if (unreserved) {
+            if (wi + 1 >= out_sz) {
+                out[wi] = '\0';
+                return false;
+            }
+            out[wi++] = (char)c;
+        } else {
+            if (wi + 3 >= out_sz) {
+                out[wi] = '\0';
+                return false;
+            }
+            out[wi++] = '%';
+            out[wi++] = k_hex[(c >> 4) & 0x0F];
+            out[wi++] = k_hex[c & 0x0F];
+        }
+    }
+    out[wi] = '\0';
+    return true;
+}
+
 bool util_url_unwrap_redirect(const char *raw_url, char *out, size_t out_sz)
 {
     if (!raw_url || !out || out_sz == 0)

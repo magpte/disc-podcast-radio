@@ -55,6 +55,7 @@ bool util_url_resolve(const char *base_url, const char *ref, char *out, size_t o
 void util_url_ext(const char *url, char *out, size_t out_sz);
 bool util_url_looks_like_hls(const char *url);
 void util_url_decode(const char *in, size_t in_len, char *out, size_t out_sz);
+bool util_url_encode(const char *in, char *out, size_t out_sz);
 void util_canonical_media_key(const char *raw_url, char *out, size_t out_sz);
 void util_episode_bp_key(const char *title, const char *subtitle, char *out, size_t out_sz);
 bool util_str_contains_ci(const char *haystack, const char *needle);

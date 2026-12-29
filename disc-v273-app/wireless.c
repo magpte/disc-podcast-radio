@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,6 +27,10 @@ typedef struct {
     bool stopping;
     uint32_t stop_at_ms;
 } wireless_proc_t;
+
+static atomic_bool g_bt_check_pending = false;
+static bool g_bt_check_inflight = false;
+static uint32_t g_bt_check_sent_ms = 0;
 
 static uint32_t wl_mono_ms(void)
 {
@@ -101,6 +106,10 @@ static int start_proc(wireless_proc_t *p, const char *script_name, const char *a
     p->oversized = false;
     p->stopping = false;
     p->stop_at_ms = 0;
+    if (p->is_bt) {
+        g_bt_check_inflight = false;
+        g_bt_check_sent_ms = 0;
+    }
     return 0;
 }
 
@@ -140,11 +149,14 @@ static void stop_proc(wireless_proc_t *p, int wait_ms)
     p->oversized = false;
     p->stopping = false;
     p->stop_at_ms = 0;
-    if (had_pid) {
-        app_logf_sync("wireless", "Stopped %s helper in %ums (sigkill=%d)",
+    if (p->is_bt) {
+        g_bt_check_inflight = false;
+        g_bt_check_sent_ms = 0;
+    }
+    if (had_pid && used_kill) {
+        app_logf_sync("wireless", "Stopped %s helper in %ums (sigkill=1)",
                       p->is_bt ? "BT" : "Wi-Fi",
-                      (unsigned int)(wl_mono_ms() - t0),
-                      used_kill ? 1 : 0);
+                      (unsigned int)(wl_mono_ms() - t0));
     }
 }
 
@@ -155,6 +167,71 @@ static bool send_line(wireless_proc_t *p, const char *line)
     size_t len = strlen(line);
     ssize_t n = send(p->fd, line, len, MSG_NOSIGNAL);
     return n == (ssize_t)len;
+}
+
+static int hex_nibble(char c)
+{
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    return -1;
+}
+
+static void unescape_wpa_ssid(const char *src, char *dst, size_t dst_sz)
+{
+    if (!dst || dst_sz == 0)
+        return;
+    dst[0] = '\0';
+    if (!src)
+        return;
+
+    size_t i = 0;
+    size_t j = 0;
+    while (src[i] != '\0' && j + 1 < dst_sz) {
+        if (src[i] == '\\' && src[i + 1] != '\0') {
+            char next = src[i + 1];
+            if (next == 'x' || next == 'X') {
+                int hi = hex_nibble(src[i + 2]);
+                int lo = (hi >= 0) ? hex_nibble(src[i + 3]) : -1;
+                if (hi >= 0 && lo >= 0) {
+                    dst[j++] = (char)((hi << 4) | lo);
+                    i += 4;
+                    continue;
+                }
+            } else if (next == '\\' || next == '"') {
+                dst[j++] = next;
+                i += 2;
+                continue;
+            } else if (next == 't') {
+                dst[j++] = '\t';
+                i += 2;
+                continue;
+            } else if (next == 'e') {
+                dst[j++] = '\x1b';
+                i += 2;
+                continue;
+            }
+            dst[j++] = next;
+            i += 2;
+            continue;
+        }
+        dst[j++] = src[i++];
+    }
+    dst[j] = '\0';
+
+    size_t start = 0;
+    while (dst[start] == ' ' || dst[start] == '\t' || dst[start] == '\r' || dst[start] == '\n')
+        ++start;
+    size_t end = strlen(dst);
+    while (end > start && (dst[end - 1] == ' ' || dst[end - 1] == '\t' ||
+                           dst[end - 1] == '\r' || dst[end - 1] == '\n'))
+        --end;
+    if (start > 0)
+        memmove(dst, dst + start, end - start);
+    dst[end - start] = '\0';
 }
 
 static void handle_line(wireless_proc_t *p, char *line)
@@ -177,7 +254,10 @@ static void handle_line(wireless_proc_t *p, char *line)
             app_set_wifi_state(true, rest[0] != '\0', rest, ssid, NULL);
             app_logf("wireless", "Wi-Fi IP=%s", rest[0] ? rest : "(none)");
         } else if (strcmp(tag, "SSID") == 0) {
-            app_set_wifi_state(true, conn, ip, rest, NULL);
+            char decoded[64];
+            unescape_wpa_ssid(rest, decoded, sizeof(decoded));
+            app_set_wifi_state(true, conn, ip, decoded, NULL);
+            app_logf("wireless", "Wi-Fi SSID=%s", decoded[0] ? decoded : "(none)");
         } else if (strcmp(tag, "LINK") == 0) {
             if (rest[0] == '\0') {
                 g_wifi_pm_state = -1;
@@ -187,7 +267,7 @@ static void handle_line(wireless_proc_t *p, char *line)
                 app_set_wifi_state(ready, true, ip, ssid, rest);
             }
         } else if (strcmp(tag, "INFO") == 0) {
-            app_logf("wireless", "Wi-Fi %s", rest);
+            /* Suppress routine wl init/PM chatter */
         } else if (strcmp(tag, "ERROR") == 0 || strcmp(tag, "WARN") == 0) {
             app_logf("wireless", "Wi-Fi %s: %s", tag, rest);
         }
@@ -197,15 +277,19 @@ static void handle_line(wireless_proc_t *p, char *line)
         app_get_bt_state(&en, &ready, &conn, addr, sizeof(addr), name, sizeof(name));
         if (strcmp(tag, "READY") == 0) {
             app_set_bt_state(true, true, conn, addr, name);
-            app_logf("wireless", "BT READY");
+        } else if (strcmp(tag, "CHECK_OK") == 0) {
+            g_bt_check_inflight = false;
+            return;
         } else if (strcmp(tag, "NAME") == 0) {
             app_set_bt_state(true, ready, conn, addr, rest);
         } else if (strcmp(tag, "LINK") == 0) {
             if (rest[0] == '\0') {
+                g_bt_check_inflight = false;
                 app_set_bt_state(true, ready, false, "", "");
                 app_on_audio_route_changed(false, "");
                 audio_out_set_bluetooth("");
-                app_logf("wireless", "BT LINK disconnected");
+                if (conn)
+                    app_logf("wireless", "BT LINK disconnected");
             } else {
                 app_set_bt_state(true, ready, true, rest, name);
                 app_on_audio_route_changed(true, rest);
@@ -213,7 +297,7 @@ static void handle_line(wireless_proc_t *p, char *line)
                 app_logf("wireless", "BT LINK connected=%s", rest);
             }
         } else if (strcmp(tag, "INFO") == 0) {
-            app_logf("wireless", "BT %s", rest);
+            /* Suppress routine BT info chatter */
         } else if (strcmp(tag, "ERROR") == 0 || strcmp(tag, "WARN") == 0) {
             app_logf("wireless", "BT %s: %s", tag, rest);
         }
@@ -338,7 +422,6 @@ int wireless_start_bt(void)
     snprintf(bt_last_arg, sizeof(bt_last_arg), "%s/bt_last.conf", app.data_dir);
     char codec[16];
     backend_get_bt_codec(codec, sizeof(codec));
-    app_logf("wireless", "Starting BT helper (codec=%s)", codec);
     app_set_bt_state(true, false, false, "", "");
     return start_proc(&bt_proc, "bt_ctl.sh", bt_last_arg, codec);
 }
@@ -359,6 +442,8 @@ void wireless_stop_bt_async(void)
     }
     bt_proc.line_len = 0;
     bt_proc.oversized = false;
+    g_bt_check_inflight = false;
+    g_bt_check_sent_ms = 0;
     app_on_audio_route_changed(false, "");
     audio_out_set_bluetooth("");
     app_set_bt_state(false, false, false, "", "");
@@ -373,10 +458,54 @@ bool wireless_bt_stopping(void) { return bt_proc.pid > 0 && bt_proc.stopping; }
 bool wireless_bt_running(void) { return bt_proc.pid > 0 && !bt_proc.stopping; }
 bool wireless_send_bt(const char *line) { return send_line(&bt_proc, line); }
 
+static void send_bt_check_locked_or_main(void)
+{
+    if (bt_proc.fd < 0 || bt_proc.stopping)
+        return;
+    uint32_t now = wl_mono_ms();
+    if (g_bt_check_inflight && (uint32_t)(now - g_bt_check_sent_ms) < 10000U)
+        return;
+    if (send_line(&bt_proc, "check\n")) {
+        g_bt_check_inflight = true;
+        g_bt_check_sent_ms = now;
+    }
+}
+
+void wireless_check_bt_link(void)
+{
+    bool conn = false;
+    app_get_bt_state(NULL, NULL, &conn, NULL, 0, NULL, 0);
+    if (conn)
+        send_bt_check_locked_or_main();
+}
+
+void wireless_request_bt_check(void)
+{
+    atomic_store(&g_bt_check_pending, true);
+}
+
+void wireless_notify_bt_audio_lost(void)
+{
+    bool en = false, ready = false, conn = false;
+    app_get_bt_state(&en, &ready, &conn, NULL, 0, NULL, 0);
+    if (conn) {
+        app_set_bt_state(en, ready, false, "", "");
+        app_on_audio_route_changed(false, "");
+        audio_out_set_bluetooth("");
+        app_logf("wireless", "BT audio lost -> switched to wired");
+    } else {
+        app_on_audio_route_changed(false, "");
+        audio_out_set_bluetooth("");
+    }
+    atomic_store(&g_bt_check_pending, true);
+}
+
 void wireless_poll(void)
 {
     poll_proc(&wifi_proc);
     poll_proc(&bt_proc);
+    if (atomic_exchange(&g_bt_check_pending, false))
+        send_bt_check_locked_or_main();
 }
 
 void wireless_shutdown(void)

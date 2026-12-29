@@ -52,6 +52,7 @@ unsigned int app_volume_to_attenuation(unsigned int percent);
 int app_apply_volume(disc_hw_audio *session, unsigned int percent);
 int app_set_volume(unsigned int percent);
 unsigned int app_get_volume(void);
+unsigned int app_get_local_volume(void);
 bool app_volume_is_bluetooth(void);
 void app_on_audio_route_changed(bool bt_active, const char *bt_mac);
 

@@ -593,6 +593,12 @@ int store_init(const char *data_dir)
         "  name TEXT NOT NULL,"
         "  url TEXT NOT NULL"
         ");"
+        "CREATE TABLE IF NOT EXISTS station_favorites ("
+        "  category TEXT NOT NULL,"
+        "  url TEXT NOT NULL,"
+        "  favorited_at INTEGER NOT NULL DEFAULT 0,"
+        "  PRIMARY KEY(category, url)"
+        ");"
         "CREATE TABLE IF NOT EXISTS breakpoints ("
         "  bp_key TEXT PRIMARY KEY,"
         "  url TEXT NOT NULL DEFAULT '',"
@@ -601,6 +607,14 @@ int store_init(const char *data_dir)
         "  pos_sec INTEGER NOT NULL DEFAULT 0,"
         "  dur_sec INTEGER NOT NULL DEFAULT 0,"
         "  updated_at INTEGER NOT NULL DEFAULT 0"
+        ");"
+        "CREATE TABLE IF NOT EXISTS podcast_playlist ("
+        "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        "  feed_title TEXT NOT NULL DEFAULT '',"
+        "  title TEXT NOT NULL,"
+        "  audio_url TEXT UNIQUE NOT NULL,"
+        "  duration_sec INTEGER NOT NULL DEFAULT 0,"
+        "  added_at INTEGER NOT NULL DEFAULT 0"
         ");";
 
     if (!sql_exec_locked(schema)) {
@@ -627,9 +641,6 @@ int store_init(const char *data_dir)
     if (!kv_get_locked("defaults_version", dv, sizeof(dv)))
         kv_set_locked("defaults_version", STORE_DEFAULTS_VERSION);
 
-    app_logf("store", "SQLite ready: %s (podcasts=%d stations=%d)", db_path,
-             sql_count_locked("SELECT COUNT(*) FROM podcasts;"),
-             sql_count_locked("SELECT COUNT(*) FROM stations;"));
     pthread_mutex_unlock(&g_store_lock);
     return 0;
 }
@@ -824,6 +835,321 @@ bool store_replace_podcasts_preserve_cache(const store_podcast_meta_t *items, un
     }
     bool ok = replace_podcasts_locked(merged, count);
     free(merged);
+    pthread_mutex_unlock(&g_store_lock);
+    return ok;
+}
+
+bool store_has_podcast_url(const char *feed_url)
+{
+    if (!feed_url || !feed_url[0])
+        return false;
+    bool found = false;
+    pthread_mutex_lock(&g_store_lock);
+    if (g_db) {
+        dyn_sqlite3_stmt_t *st = NULL;
+        if (g_sq->prepare_v2(g_db, "SELECT 1 FROM podcasts WHERE url = ?1 LIMIT 1;",
+                             -1, &st, NULL) == DYN_SQLITE_OK) {
+            g_sq->bind_text(st, 1, feed_url, -1, DYN_SQLITE_TRANSIENT);
+            if (g_sq->step(st) == DYN_SQLITE_ROW)
+                found = true;
+            g_sq->finalize(st);
+        }
+    }
+    pthread_mutex_unlock(&g_store_lock);
+    return found;
+}
+
+bool store_add_podcast(const char *id, const char *title, const char *feed_url,
+                       const pod_ep_t *initial_eps, unsigned int initial_ep_count)
+{
+    if (!feed_url || !feed_url[0])
+        return false;
+    if (initial_ep_count > MAX_POD_EPS)
+        initial_ep_count = MAX_POD_EPS;
+
+    const char *safe_title = (title && title[0]) ? title : "未命名播客";
+    char gen_id[64];
+    if (id && id[0]) {
+        util_copy_str(gen_id, sizeof(gen_id), id);
+    } else {
+        char hex[17];
+        util_fnv1a_64_hex(feed_url, strlen(feed_url), hex);
+        snprintf(gen_id, sizeof(gen_id), "p_%s", hex);
+    }
+
+    pthread_mutex_lock(&g_store_lock);
+    if (!g_db) {
+        pthread_mutex_unlock(&g_store_lock);
+        return false;
+    }
+
+    bool exists = false;
+    dyn_sqlite3_stmt_t *q = NULL;
+    if (g_sq->prepare_v2(g_db, "SELECT 1 FROM podcasts WHERE url = ?1 LIMIT 1;",
+                         -1, &q, NULL) == DYN_SQLITE_OK) {
+        g_sq->bind_text(q, 1, feed_url, -1, DYN_SQLITE_TRANSIENT);
+        if (g_sq->step(q) == DYN_SQLITE_ROW)
+            exists = true;
+        g_sq->finalize(q);
+    }
+
+    bool ok = false;
+    if (exists) {
+        if (initial_eps && initial_ep_count > 0) {
+            ok = save_feed_episodes_locked(feed_url, safe_title, "", "",
+                                           (int64_t)time(NULL), initial_eps, initial_ep_count);
+        } else {
+            ok = true;
+        }
+        pthread_mutex_unlock(&g_store_lock);
+        return ok;
+    }
+
+    int cur_cnt = sql_count_locked("SELECT COUNT(*) FROM podcasts;");
+    if (cur_cnt < 0 || cur_cnt >= MAX_POD_FEEDS) {
+        pthread_mutex_unlock(&g_store_lock);
+        return false;
+    }
+
+    if (!sql_exec_locked("BEGIN IMMEDIATE;")) {
+        pthread_mutex_unlock(&g_store_lock);
+        return false;
+    }
+
+    int next_ord = 0;
+    if (g_sq->prepare_v2(g_db, "SELECT COALESCE(MAX(ord) + 1, 0) FROM podcasts;",
+                         -1, &q, NULL) == DYN_SQLITE_OK) {
+        if (g_sq->step(q) == DYN_SQLITE_ROW)
+            next_ord = g_sq->column_int(q, 0);
+        g_sq->finalize(q);
+    }
+
+    ok = true;
+    int64_t ref_at = (initial_eps && initial_ep_count > 0) ? (int64_t)time(NULL) : 0;
+    dyn_sqlite3_stmt_t *ins = NULL;
+    if (g_sq->prepare_v2(g_db,
+                         "INSERT INTO podcasts(ord, id, title, url, etag, last_modified, refreshed_at) "
+                         "VALUES(?1, ?2, ?3, ?4, '', '', ?5);",
+                         -1, &ins, NULL) == DYN_SQLITE_OK) {
+        g_sq->bind_int(ins, 1, next_ord);
+        g_sq->bind_text(ins, 2, gen_id, -1, DYN_SQLITE_TRANSIENT);
+        g_sq->bind_text(ins, 3, safe_title, -1, DYN_SQLITE_TRANSIENT);
+        g_sq->bind_text(ins, 4, feed_url, -1, DYN_SQLITE_TRANSIENT);
+        g_sq->bind_int64(ins, 5, ref_at);
+        if (g_sq->step(ins) != DYN_SQLITE_DONE)
+            ok = false;
+        g_sq->finalize(ins);
+    } else {
+        ok = false;
+    }
+
+    if (ok && initial_eps && initial_ep_count > 0) {
+        dyn_sqlite3_stmt_t *eins = NULL;
+        if (g_sq->prepare_v2(g_db,
+                             "INSERT OR REPLACE INTO episodes(feed_url, ord, title, audio_url, duration_sec) "
+                             "VALUES(?1, ?2, ?3, ?4, ?5);",
+                             -1, &eins, NULL) == DYN_SQLITE_OK) {
+            for (unsigned int i = 0; i < initial_ep_count; ++i) {
+                if (!initial_eps[i].title[0] || !initial_eps[i].url[0])
+                    continue;
+                g_sq->reset(eins);
+                g_sq->clear_bindings(eins);
+                g_sq->bind_text(eins, 1, feed_url, -1, DYN_SQLITE_TRANSIENT);
+                g_sq->bind_int(eins, 2, (int)i);
+                g_sq->bind_text(eins, 3, initial_eps[i].title, -1, DYN_SQLITE_TRANSIENT);
+                g_sq->bind_text(eins, 4, initial_eps[i].url, -1, DYN_SQLITE_TRANSIENT);
+                g_sq->bind_int(eins, 5, initial_eps[i].duration_sec > 0 ? initial_eps[i].duration_sec : 0);
+                if (g_sq->step(eins) != DYN_SQLITE_DONE) {
+                    ok = false;
+                    break;
+                }
+            }
+            g_sq->finalize(eins);
+        } else {
+            ok = false;
+        }
+    }
+
+    ok = sql_exec_locked(ok ? "COMMIT;" : "ROLLBACK;") && ok;
+    pthread_mutex_unlock(&g_store_lock);
+    return ok;
+}
+
+bool store_remove_podcast(const char *feed_url)
+{
+    if (!feed_url || !feed_url[0])
+        return false;
+    pthread_mutex_lock(&g_store_lock);
+    if (!g_db) {
+        pthread_mutex_unlock(&g_store_lock);
+        return false;
+    }
+    if (!sql_exec_locked("BEGIN IMMEDIATE;")) {
+        pthread_mutex_unlock(&g_store_lock);
+        return false;
+    }
+
+    bool ok = true;
+    int removed = 0;
+    dyn_sqlite3_stmt_t *st = NULL;
+    if (g_sq->prepare_v2(g_db, "DELETE FROM episodes WHERE feed_url = ?1;", -1, &st, NULL) == DYN_SQLITE_OK) {
+        g_sq->bind_text(st, 1, feed_url, -1, DYN_SQLITE_TRANSIENT);
+        if (g_sq->step(st) != DYN_SQLITE_DONE)
+            ok = false;
+        g_sq->finalize(st);
+    } else {
+        ok = false;
+    }
+
+    if (ok) {
+        if (g_sq->prepare_v2(g_db, "DELETE FROM podcasts WHERE url = ?1;", -1, &st, NULL) == DYN_SQLITE_OK) {
+            g_sq->bind_text(st, 1, feed_url, -1, DYN_SQLITE_TRANSIENT);
+            if (g_sq->step(st) != DYN_SQLITE_DONE)
+                ok = false;
+            else
+                removed = g_sq->changes(g_db);
+            g_sq->finalize(st);
+        } else {
+            ok = false;
+        }
+    }
+
+    if (ok && removed > 0) {
+        /* Shift ord to avoid UNIQUE/PK collision, then compact 0..N-1 in order */
+        if (!sql_exec_locked("UPDATE podcasts SET ord = ord + 10000;")) {
+            ok = false;
+        } else {
+            char **urls = NULL;
+            unsigned int ucnt = 0;
+            int total = sql_count_locked("SELECT COUNT(*) FROM podcasts;");
+            if (total > 0) {
+                urls = calloc((size_t)total, sizeof(char *));
+                if (!urls) {
+                    ok = false;
+                } else if (g_sq->prepare_v2(g_db, "SELECT url FROM podcasts ORDER BY ord ASC;",
+                                            -1, &st, NULL) == DYN_SQLITE_OK) {
+                    while (g_sq->step(st) == DYN_SQLITE_ROW && ucnt < (unsigned int)total) {
+                        const unsigned char *u = g_sq->column_text(st, 0);
+                        if (u)
+                            urls[ucnt++] = strdup((const char *)u);
+                    }
+                    g_sq->finalize(st);
+                } else {
+                    ok = false;
+                }
+            }
+            if (ok && ucnt > 0) {
+                if (g_sq->prepare_v2(g_db, "UPDATE podcasts SET ord = ?1 WHERE url = ?2;",
+                                     -1, &st, NULL) == DYN_SQLITE_OK) {
+                    for (unsigned int i = 0; i < ucnt; ++i) {
+                        if (!urls[i])
+                            continue;
+                        g_sq->reset(st);
+                        g_sq->clear_bindings(st);
+                        g_sq->bind_int(st, 1, (int)i);
+                        g_sq->bind_text(st, 2, urls[i], -1, DYN_SQLITE_TRANSIENT);
+                        if (g_sq->step(st) != DYN_SQLITE_DONE) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    g_sq->finalize(st);
+                } else {
+                    ok = false;
+                }
+            }
+            if (urls) {
+                for (unsigned int i = 0; i < ucnt; ++i)
+                    free(urls[i]);
+                free(urls);
+            }
+        }
+    }
+
+    ok = sql_exec_locked(ok ? "COMMIT;" : "ROLLBACK;") && ok;
+    pthread_mutex_unlock(&g_store_lock);
+    return ok && (removed > 0);
+}
+
+bool store_reorder_podcast(unsigned int from_idx, unsigned int to_idx)
+{
+    pthread_mutex_lock(&g_store_lock);
+    if (!g_db) {
+        pthread_mutex_unlock(&g_store_lock);
+        return false;
+    }
+
+    char *urls[MAX_POD_FEEDS] = {0};
+    unsigned int n = 0;
+    bool ok = true;
+    dyn_sqlite3_stmt_t *st = NULL;
+    if (g_sq->prepare_v2(g_db, "SELECT url FROM podcasts ORDER BY ord ASC;", -1, &st, NULL) == DYN_SQLITE_OK) {
+        while (g_sq->step(st) == DYN_SQLITE_ROW && n < MAX_POD_FEEDS) {
+            const unsigned char *u = g_sq->column_text(st, 0);
+            if (!u)
+                continue;
+            urls[n] = strdup((const char *)u);
+            if (!urls[n]) {
+                ok = false;
+                break;
+            }
+            ++n;
+        }
+        g_sq->finalize(st);
+    } else {
+        ok = false;
+    }
+
+    if (!ok || from_idx >= n || to_idx >= n) {
+        for (unsigned int i = 0; i < n; ++i)
+            free(urls[i]);
+        pthread_mutex_unlock(&g_store_lock);
+        return false;
+    }
+
+    if (from_idx == to_idx) {
+        for (unsigned int i = 0; i < n; ++i)
+            free(urls[i]);
+        pthread_mutex_unlock(&g_store_lock);
+        return true;
+    }
+
+    char *moved = urls[from_idx];
+    if (from_idx < to_idx) {
+        for (unsigned int i = from_idx; i < to_idx; ++i)
+            urls[i] = urls[i + 1];
+    } else {
+        for (unsigned int i = from_idx; i > to_idx; --i)
+            urls[i] = urls[i - 1];
+    }
+    urls[to_idx] = moved;
+
+    if (!sql_exec_locked("BEGIN IMMEDIATE;")) {
+        ok = false;
+    } else {
+        if (!sql_exec_locked("UPDATE podcasts SET ord = ord + 10000;")) {
+            ok = false;
+        } else if (g_sq->prepare_v2(g_db, "UPDATE podcasts SET ord = ?1 WHERE url = ?2;",
+                                    -1, &st, NULL) == DYN_SQLITE_OK) {
+            for (unsigned int i = 0; i < n; ++i) {
+                g_sq->reset(st);
+                g_sq->clear_bindings(st);
+                g_sq->bind_int(st, 1, (int)i);
+                g_sq->bind_text(st, 2, urls[i], -1, DYN_SQLITE_TRANSIENT);
+                if (g_sq->step(st) != DYN_SQLITE_DONE) {
+                    ok = false;
+                    break;
+                }
+            }
+            g_sq->finalize(st);
+        } else {
+            ok = false;
+        }
+        ok = sql_exec_locked(ok ? "COMMIT;" : "ROLLBACK;") && ok;
+    }
+
+    for (unsigned int i = 0; i < n; ++i)
+        free(urls[i]);
     pthread_mutex_unlock(&g_store_lock);
     return ok;
 }
@@ -1044,61 +1370,149 @@ bool store_replace_stations(const store_station_t *items, unsigned int count)
     return ok;
 }
 
+bool store_toggle_station_favorite(const char *category, const char *url, bool *is_fav_out)
+{
+    if (!url || !url[0])
+        return false;
+    const char *cat = (category && category[0]) ? category : "网络电台";
+    bool exists = false;
+    bool ok = false;
+    bool is_fav = false;
+
+    pthread_mutex_lock(&g_store_lock);
+    if (!g_db) {
+        pthread_mutex_unlock(&g_store_lock);
+        return false;
+    }
+
+    dyn_sqlite3_stmt_t *st = NULL;
+    if (g_sq->prepare_v2(g_db,
+                         "SELECT 1 FROM station_favorites WHERE category = ?1 AND url = ?2 LIMIT 1;",
+                         -1, &st, NULL) == DYN_SQLITE_OK) {
+        g_sq->bind_text(st, 1, cat, -1, DYN_SQLITE_TRANSIENT);
+        g_sq->bind_text(st, 2, url, -1, DYN_SQLITE_TRANSIENT);
+        if (g_sq->step(st) == DYN_SQLITE_ROW)
+            exists = true;
+        g_sq->finalize(st);
+        st = NULL;
+
+        if (exists) {
+            if (g_sq->prepare_v2(g_db,
+                                 "DELETE FROM station_favorites WHERE category = ?1 AND url = ?2;",
+                                 -1, &st, NULL) == DYN_SQLITE_OK) {
+                g_sq->bind_text(st, 1, cat, -1, DYN_SQLITE_TRANSIENT);
+                g_sq->bind_text(st, 2, url, -1, DYN_SQLITE_TRANSIENT);
+                ok = (g_sq->step(st) == DYN_SQLITE_DONE);
+                g_sq->finalize(st);
+                is_fav = false;
+            }
+        } else {
+            if (g_sq->prepare_v2(g_db,
+                                 "INSERT INTO station_favorites(category, url, favorited_at) "
+                                 "VALUES(?1, ?2, COALESCE((SELECT MAX(favorited_at) FROM station_favorites), 0) + 1);",
+                                 -1, &st, NULL) == DYN_SQLITE_OK) {
+                g_sq->bind_text(st, 1, cat, -1, DYN_SQLITE_TRANSIENT);
+                g_sq->bind_text(st, 2, url, -1, DYN_SQLITE_TRANSIENT);
+                ok = (g_sq->step(st) == DYN_SQLITE_DONE);
+                g_sq->finalize(st);
+                is_fav = true;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_store_lock);
+
+    if (ok && is_fav_out)
+        *is_fav_out = is_fav;
+    return ok;
+}
+
 bool store_load_radios_snapshot(radio_cat_list_t *out)
 {
     if (!out)
         return false;
     memset(out, 0, sizeof(*out));
 
-    store_station_t *arr = NULL;
-    unsigned int cnt = 0;
-    if (!store_list_stations(&arr, &cnt) || cnt == 0) {
-        free(arr);
-        return true;
+    pthread_mutex_lock(&g_store_lock);
+    if (!g_db) {
+        pthread_mutex_unlock(&g_store_lock);
+        return false;
     }
 
     radio_cat_t *cats = calloc(MAX_RADIO_CATS, sizeof(*cats));
     if (!cats) {
-        free(arr);
+        pthread_mutex_unlock(&g_store_lock);
         return false;
     }
     unsigned int cat_count = 0;
     unsigned int cat_caps[MAX_RADIO_CATS] = {0};
 
-    for (unsigned int i = 0; i < cnt; ++i) {
-        const char *cname = arr[i].category[0] ? arr[i].category : "网络电台";
-        int idx = -1;
-        for (unsigned int c = 0; c < cat_count; ++c) {
-            if (strcmp(cats[c].name, cname) == 0) {
-                idx = (int)c;
-                break;
+    dyn_sqlite3_stmt_t *st = NULL;
+    const char *sql =
+        "SELECT s.category, s.name, s.url, "
+        "       CASE WHEN f.favorited_at IS NOT NULL THEN 1 ELSE 0 END AS is_fav "
+        "FROM stations s "
+        "JOIN (SELECT category, MIN(ord) AS cat_ord FROM stations GROUP BY category) c "
+        "  ON c.category = s.category "
+        "LEFT JOIN station_favorites f "
+        "  ON f.category = s.category AND f.url = s.url "
+        "ORDER BY c.cat_ord ASC, "
+        "         is_fav DESC, "
+        "         COALESCE(f.favorited_at, 0) DESC, "
+        "         s.ord ASC;";
+
+    if (g_sq->prepare_v2(g_db, sql, -1, &st, NULL) == DYN_SQLITE_OK) {
+        while (g_sq->step(st) == DYN_SQLITE_ROW) {
+            const unsigned char *sc = g_sq->column_text(st, 0);
+            const unsigned char *sn = g_sq->column_text(st, 1);
+            const unsigned char *su = g_sq->column_text(st, 2);
+            bool is_fav = (g_sq->column_int(st, 3) != 0);
+
+            const char *cname = (sc && sc[0]) ? (const char *)sc : "网络电台";
+            int idx = -1;
+            for (unsigned int c = 0; c < cat_count; ++c) {
+                if (strcmp(cats[c].name, cname) == 0) {
+                    idx = (int)c;
+                    break;
+                }
             }
-        }
-        if (idx < 0) {
-            if (cat_count >= MAX_RADIO_CATS)
+            if (idx < 0) {
+                if (cat_count >= MAX_RADIO_CATS)
+                    continue;
+                idx = (int)cat_count++;
+                util_copy_str(cats[idx].name, sizeof(cats[idx].name), cname);
+            }
+            radio_cat_t *cat = &cats[idx];
+            if (cat->station_count >= MAX_RADIO_STATIONS)
                 continue;
-            idx = (int)cat_count++;
-            util_copy_str(cats[idx].name, sizeof(cats[idx].name), cname);
+            if (cat->station_count == cat_caps[idx]) {
+                unsigned int ncap = cat_caps[idx] ? cat_caps[idx] * 2 : 8;
+                if (ncap > MAX_RADIO_STATIONS)
+                    ncap = MAX_RADIO_STATIONS;
+                radio_station_t *ns = realloc(cat->stations, ncap * sizeof(radio_station_t));
+                if (!ns)
+                    continue;
+                cat->stations = ns;
+                cat_caps[idx] = ncap;
+            }
+            radio_station_t *rs = &cat->stations[cat->station_count++];
+            memset(rs, 0, sizeof(*rs));
+            util_copy_str(rs->name, sizeof(rs->name), sn ? (const char *)sn : "");
+            util_copy_str(rs->url, sizeof(rs->url), su ? (const char *)su : "");
+            rs->favorite = is_fav;
         }
-        radio_cat_t *cat = &cats[idx];
-        if (cat->station_count >= MAX_RADIO_STATIONS)
-            continue;
-        if (cat->station_count == cat_caps[idx]) {
-            unsigned int ncap = cat_caps[idx] ? cat_caps[idx] * 2 : 8;
-            if (ncap > MAX_RADIO_STATIONS)
-                ncap = MAX_RADIO_STATIONS;
-            radio_station_t *ns = realloc(cat->stations, ncap * sizeof(radio_station_t));
-            if (!ns)
-                continue;
-            cat->stations = ns;
-            cat_caps[idx] = ncap;
-        }
-        radio_station_t *rs = &cat->stations[cat->station_count++];
-        memset(rs, 0, sizeof(*rs));
-        util_copy_str(rs->name, sizeof(rs->name), arr[i].name);
-        util_copy_str(rs->url, sizeof(rs->url), arr[i].url);
+        g_sq->finalize(st);
     }
-    free(arr);
+    pthread_mutex_unlock(&g_store_lock);
+
+    for (unsigned int c = 0; c < cat_count; ++c) {
+        if (cats[c].stations && cats[c].station_count > 0 &&
+            cats[c].station_count < cat_caps[c]) {
+            radio_station_t *s = realloc(cats[c].stations,
+                                         cats[c].station_count * sizeof(radio_station_t));
+            if (s)
+                cats[c].stations = s;
+        }
+    }
 
     if (cat_count == 0) {
         free(cats);
@@ -1196,4 +1610,173 @@ bool store_save_breakpoint(const char *url, const char *title, const char *subti
 bool store_clear_breakpoint(const char *url, const char *title, const char *subtitle)
 {
     return store_save_breakpoint(url, title, subtitle, 0, 0);
+}
+
+bool store_load_playlist_snapshot(playlist_list_t *out)
+{
+    if (!out)
+        return false;
+    out->items = NULL;
+    out->count = 0;
+
+    pthread_mutex_lock(&g_store_lock);
+    if (!g_db) {
+        pthread_mutex_unlock(&g_store_lock);
+        return false;
+    }
+
+    int cnt = sql_count_locked("SELECT COUNT(*) FROM podcast_playlist;");
+    if (cnt <= 0) {
+        pthread_mutex_unlock(&g_store_lock);
+        return true;
+    }
+    if (cnt > MAX_PLAYLIST_ITEMS)
+        cnt = MAX_PLAYLIST_ITEMS;
+
+    playlist_item_t *arr = calloc((size_t)cnt, sizeof(*arr));
+    if (!arr) {
+        pthread_mutex_unlock(&g_store_lock);
+        return false;
+    }
+
+    dyn_sqlite3_stmt_t *st = NULL;
+    unsigned int n = 0;
+    if (g_sq->prepare_v2(g_db,
+                         "SELECT feed_title, title, audio_url, duration_sec "
+                         "FROM podcast_playlist ORDER BY id ASC LIMIT ?1;",
+                         -1, &st, NULL) == DYN_SQLITE_OK) {
+        g_sq->bind_int(st, 1, cnt);
+        while (g_sq->step(st) == DYN_SQLITE_ROW && n < (unsigned int)cnt) {
+            const unsigned char *s;
+            s = g_sq->column_text(st, 0);
+            util_copy_str(arr[n].feed, sizeof(arr[n].feed), s ? (const char *)s : "");
+            s = g_sq->column_text(st, 1);
+            util_copy_str(arr[n].title, sizeof(arr[n].title), s ? (const char *)s : "");
+            s = g_sq->column_text(st, 2);
+            util_copy_str(arr[n].url, sizeof(arr[n].url), s ? (const char *)s : "");
+            arr[n].duration_sec = g_sq->column_int(st, 3);
+            arr[n].downloaded = false;
+            ++n;
+        }
+        g_sq->finalize(st);
+    }
+    pthread_mutex_unlock(&g_store_lock);
+
+    if (n == 0) {
+        free(arr);
+        return true;
+    }
+    playlist_item_t *shrunk = realloc(arr, (size_t)n * sizeof(*arr));
+    out->items = shrunk ? shrunk : arr;
+    out->count = n;
+    return true;
+}
+
+bool store_playlist_toggle(const char *feed_title, const char *title,
+                           const char *audio_url, int duration_sec,
+                           bool *in_playlist_out)
+{
+    if (in_playlist_out)
+        *in_playlist_out = false;
+    if (!title || !title[0] || !audio_url || !audio_url[0])
+        return false;
+
+    const char *feed = feed_title ? feed_title : "";
+    bool ok = false;
+    bool in_pl = false;
+
+    pthread_mutex_lock(&g_store_lock);
+    if (!g_db) {
+        pthread_mutex_unlock(&g_store_lock);
+        return false;
+    }
+
+    int64_t existing_id = -1;
+    dyn_sqlite3_stmt_t *st = NULL;
+    if (g_sq->prepare_v2(g_db,
+                         "SELECT id FROM podcast_playlist "
+                         "WHERE audio_url = ?1 OR (?2 != '' AND ?3 != '' AND LOWER(feed_title) = LOWER(?2) AND LOWER(title) = LOWER(?3)) "
+                         "LIMIT 1;",
+                         -1, &st, NULL) == DYN_SQLITE_OK) {
+        g_sq->bind_text(st, 1, audio_url, -1, DYN_SQLITE_TRANSIENT);
+        g_sq->bind_text(st, 2, feed, -1, DYN_SQLITE_TRANSIENT);
+        g_sq->bind_text(st, 3, title, -1, DYN_SQLITE_TRANSIENT);
+        if (g_sq->step(st) == DYN_SQLITE_ROW)
+            existing_id = g_sq->column_int64(st, 0);
+        g_sq->finalize(st);
+    }
+
+    if (existing_id >= 0) {
+        if (g_sq->prepare_v2(g_db,
+                             "DELETE FROM podcast_playlist WHERE id = ?1;",
+                             -1, &st, NULL) == DYN_SQLITE_OK) {
+            g_sq->bind_int64(st, 1, existing_id);
+            ok = (g_sq->step(st) == DYN_SQLITE_DONE);
+            g_sq->finalize(st);
+        }
+        in_pl = false;
+    } else {
+        int cur_cnt = sql_count_locked("SELECT COUNT(*) FROM podcast_playlist;");
+        if (cur_cnt >= 0 && cur_cnt < MAX_PLAYLIST_ITEMS) {
+            if (g_sq->prepare_v2(g_db,
+                                 "INSERT OR IGNORE INTO podcast_playlist(feed_title, title, audio_url, duration_sec, added_at) "
+                                 "VALUES(?1, ?2, ?3, ?4, ?5);",
+                                 -1, &st, NULL) == DYN_SQLITE_OK) {
+                g_sq->bind_text(st, 1, feed, -1, DYN_SQLITE_TRANSIENT);
+                g_sq->bind_text(st, 2, title, -1, DYN_SQLITE_TRANSIENT);
+                g_sq->bind_text(st, 3, audio_url, -1, DYN_SQLITE_TRANSIENT);
+                g_sq->bind_int(st, 4, duration_sec > 0 ? duration_sec : 0);
+                g_sq->bind_int64(st, 5, (int64_t)time(NULL));
+                ok = (g_sq->step(st) == DYN_SQLITE_DONE);
+                g_sq->finalize(st);
+                in_pl = ok;
+            }
+        } else {
+            ok = false;
+            in_pl = false;
+        }
+    }
+    pthread_mutex_unlock(&g_store_lock);
+
+    if (in_playlist_out)
+        *in_playlist_out = in_pl;
+    return ok;
+}
+
+bool store_playlist_remove(const char *feed_title, const char *title, const char *audio_url)
+{
+    const char *feed = feed_title ? feed_title : "";
+    const char *t = title ? title : "";
+    const char *url = audio_url ? audio_url : "";
+    if (!url[0] && (!feed[0] || !t[0]))
+        return false;
+
+    bool ok = false;
+    pthread_mutex_lock(&g_store_lock);
+    if (!g_db) {
+        pthread_mutex_unlock(&g_store_lock);
+        return false;
+    }
+    dyn_sqlite3_stmt_t *st = NULL;
+    if (g_sq->prepare_v2(g_db,
+                         "DELETE FROM podcast_playlist "
+                         "WHERE (?1 != '' AND audio_url = ?1) OR "
+                         "(?2 != '' AND ?3 != '' AND LOWER(feed_title) = LOWER(?2) AND LOWER(title) = LOWER(?3));",
+                         -1, &st, NULL) == DYN_SQLITE_OK) {
+        g_sq->bind_text(st, 1, url, -1, DYN_SQLITE_TRANSIENT);
+        g_sq->bind_text(st, 2, feed, -1, DYN_SQLITE_TRANSIENT);
+        g_sq->bind_text(st, 3, t, -1, DYN_SQLITE_TRANSIENT);
+        ok = (g_sq->step(st) == DYN_SQLITE_DONE);
+        g_sq->finalize(st);
+    }
+    pthread_mutex_unlock(&g_store_lock);
+    return ok;
+}
+
+bool store_playlist_clear(void)
+{
+    pthread_mutex_lock(&g_store_lock);
+    bool ok = g_db ? sql_exec_locked("DELETE FROM podcast_playlist;") : false;
+    pthread_mutex_unlock(&g_store_lock);
+    return ok;
 }

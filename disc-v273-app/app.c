@@ -15,7 +15,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define APP_LOG_MAX_BYTES (256U * 1024U)
+#define APP_LOG_MAX_BYTES (128U * 1024U)
 #define MAX_BT_VOL_ENTRIES 32U
 #define SYSCONFIG_DB_PATH "/usr/data/fiio/db/sysconfig.db"
 #define SQLITE_OK 0
@@ -287,7 +287,6 @@ static void load_bt_volumes(void)
     bt_vol_count = count;
     bt_vol_dirty = false;
     pthread_mutex_unlock(&state_lock);
-    app_logf("app", "Loaded BT volume defaults: default=%u/%u entries=%u", def, APP_VOLUME_MAX, count);
 }
 
 static void save_bt_volumes_snapshot(unsigned int def, const bt_vol_entry_t *entries, unsigned int count)
@@ -333,7 +332,6 @@ void app_init_volume(void)
                         loaded = (unsigned int)vol;
                         got = true;
                         sys_vol_db_ok = true;
-                        app_logf("app", "Loaded system volume: %u/%u", loaded, APP_VOLUME_MAX);
                     }
                 }
                 sql.finalize(stmt);
@@ -351,7 +349,6 @@ void app_init_volume(void)
             if (fscanf(fp, "%u", &v) == 1 && v <= APP_VOLUME_MAX) {
                 loaded = v;
                 got = true;
-                app_logf("app", "Loaded saved volume: %u/%u", loaded, APP_VOLUME_MAX);
             }
             fclose(fp);
         }
@@ -412,8 +409,6 @@ void app_sync_system_volume(void)
     }
 
     if (sys_vol_db_ok && load_sqlite()) {
-        struct timespec ts0, ts1;
-        clock_gettime(CLOCK_MONOTONIC, &ts0);
         sqlite3 *db = NULL;
         if (sql.open_v2(SYSCONFIG_DB_PATH, &db, SQLITE_OPEN_READWRITE, NULL) == SQLITE_OK && db) {
             sql.busy_timeout(db, 200);
@@ -422,11 +417,6 @@ void app_sync_system_volume(void)
             if (sql.exec(db, query, NULL, NULL, NULL) != SQLITE_OK)
                 app_logf("app", "Failed to update system volume");
             sql.close(db);
-            clock_gettime(CLOCK_MONOTONIC, &ts1);
-            unsigned long long elapsed_ms =
-                ((unsigned long long)ts1.tv_sec * 1000ULL + (unsigned long long)ts1.tv_nsec / 1000000ULL) -
-                ((unsigned long long)ts0.tv_sec * 1000ULL + (unsigned long long)ts0.tv_nsec / 1000000ULL);
-            app_logf("app", "Synced system volume %u to sysconfig.db in %llums", lvol, elapsed_ms);
         }
     }
 }
@@ -490,8 +480,6 @@ int app_dac_set_power(bool powered)
         pthread_mutex_unlock(&state_lock);
     }
 
-    bool changed = false;
-    unsigned int rate_log = APP_AUDIO_RATE;
     int r = 0;
 
     pthread_mutex_lock(&dac_lock);
@@ -502,10 +490,8 @@ int app_dac_set_power(bool powered)
     if (!powered) {
         (void)disc_hw_audio_set_mute(app.audio, 1);
         r = disc_hw_audio_set_power(app.audio, 0);
-        if (r == 0) {
+        if (r == 0)
             dac_powered = false;
-            changed = true;
-        }
     } else {
         r = disc_hw_audio_set_power(app.audio, 1);
         if (r == 0) {
@@ -514,18 +500,10 @@ int app_dac_set_power(bool powered)
             (void)app_apply_volume_nolock(app.audio, lv);
             if (dac_cur_rate != APP_AUDIO_RATE)
                 (void)disc_hw_audio_set_rate(app.audio, dac_cur_rate);
-            rate_log = dac_cur_rate;
-            changed = true;
         }
     }
     pthread_mutex_unlock(&dac_lock);
 
-    if (changed) {
-        if (!powered)
-            app_logf("app", "CS43131 DAC -> low-power");
-        else
-            app_logf("app", "CS43131 DAC -> active (vol=%u, rate=%uHz)", lv, rate_log);
-    }
     return r;
 }
 
@@ -533,7 +511,6 @@ int app_dac_set_rate(unsigned int rate_hz)
 {
     if (rate_hz == 0)
         return -1;
-    bool changed = false;
     int r = 0;
     pthread_mutex_lock(&dac_lock);
     if (!app.audio || !dac_powered) {
@@ -545,13 +522,9 @@ int app_dac_set_rate(unsigned int rate_hz)
         return 0;
     }
     r = disc_hw_audio_set_rate(app.audio, rate_hz);
-    if (r == 0) {
+    if (r == 0)
         dac_cur_rate = rate_hz;
-        changed = true;
-    }
     pthread_mutex_unlock(&dac_lock);
-    if (changed)
-        app_logf("app", "CS43131 DAC rate -> %u Hz", rate_hz);
     return r;
 }
 
@@ -571,7 +544,6 @@ void app_on_audio_route_changed(bool bt_active, const char *bt_mac)
 {
     disc_hw_audio *dac = NULL;
     unsigned int lv = APP_VOLUME_DEFAULT;
-    unsigned int bv = APP_BT_VOLUME_DEFAULT;
     unsigned int bdef = APP_BT_VOLUME_DEFAULT;
     bt_vol_entry_t bsnap[MAX_BT_VOL_ENTRIES];
     unsigned int bcount = 0;
@@ -582,7 +554,7 @@ void app_on_audio_route_changed(bool bt_active, const char *bt_mac)
     if (bt_active) {
         if (bt_mac && bt_mac[0])
             snprintf(mac_copy, sizeof(mac_copy), "%s", bt_mac);
-        bv = lookup_bt_vol_locked(mac_copy);
+        unsigned int bv = lookup_bt_vol_locked(mac_copy);
         bt_vol = bv;
         snprintf(bt_vol_mac, sizeof(bt_vol_mac), "%s", mac_copy);
         app.volume = bv;
@@ -602,7 +574,6 @@ void app_on_audio_route_changed(bool bt_active, const char *bt_mac)
         }
         bt_vol_mac[0] = '\0';
         lv = local_vol;
-        bv = bt_vol;
         bdef = bt_default_vol;
         bdirty = bt_vol_dirty;
         bt_vol_dirty = false;
@@ -619,8 +590,6 @@ void app_on_audio_route_changed(bool bt_active, const char *bt_mac)
     if (bt_active) {
         if (dac)
             (void)app_dac_set_power(false);
-        app_logf("app", "Route -> BT (%s), volume=%u/%u (wired=%u)",
-                 mac_copy[0] ? mac_copy : "unknown", bv, APP_VOLUME_MAX, lv);
     } else {
         if (bdirty)
             save_bt_volumes_snapshot(bdef, bsnap, bcount);
@@ -628,8 +597,6 @@ void app_on_audio_route_changed(bool bt_active, const char *bt_mac)
             (void)app_dac_set_mute(true);
             (void)app_apply_volume(dac, lv);
         }
-        app_logf("app", "Route -> Wired, volume=%u/%u (bt=%u)",
-                 lv, APP_VOLUME_MAX, bv);
     }
 }
 
@@ -667,6 +634,14 @@ int app_set_volume(unsigned int vol)
 unsigned int app_get_volume(void)
 {
     return atomic_load(&active_vol);
+}
+
+unsigned int app_get_local_volume(void)
+{
+    pthread_mutex_lock(&state_lock);
+    unsigned int lv = local_vol;
+    pthread_mutex_unlock(&state_lock);
+    return lv;
 }
 
 bool app_volume_is_bluetooth(void)

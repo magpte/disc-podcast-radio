@@ -5,5 +5,5 @@
     "executable": "podcast_radio",
     "audio_mode": "self",
     "power_manage": "y",
-    "long_press_exit": "y"
+    "long_press_exit": "n"
 }

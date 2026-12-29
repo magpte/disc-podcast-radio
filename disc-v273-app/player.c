@@ -11,6 +11,7 @@
 #include "app.h"
 #include "audio_out.h"
 #include "disc_hw.h"
+#include "wireless.h"
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -90,6 +91,8 @@ static pthread_t worker_thread;
 static bool worker_running;
 static pthread_mutex_t job_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t job_cond = PTHREAD_COND_INITIALIZER;
+static bool job_cond_inited;
+static bool job_cond_monotonic;
 static play_job_t *pending_job;
 
 static void save_current_breakpoint_sync(void)
@@ -162,7 +165,6 @@ static bool load_decoder_once(void)
         dec.net_init_once();
     dec_loaded = true;
     pthread_mutex_unlock(&dec_lock);
-    app_logf("player", "libfiio_decoder.so loaded");
     return true;
 }
 
@@ -181,7 +183,6 @@ static void unload_decoder(void)
 static void set_state(unsigned int gen, player_state_t st, const char *err)
 {
     bool log_err = false;
-    bool log_fin = false;
     pthread_mutex_lock(&state_lock);
     if (gen == 0 || gen == atomic_load(&active_gen)) {
         cur_state = st;
@@ -191,14 +192,10 @@ static void set_state(unsigned int gen, player_state_t st, const char *err)
             cur_error[0] = '\0';
         if (st == PLAYER_ERROR)
             log_err = true;
-        else if (st == PLAYER_FINISHED)
-            log_fin = true;
     }
     pthread_mutex_unlock(&state_lock);
     if (log_err)
         app_logf("player", "State -> ERROR: %s", err ? err : "");
-    else if (log_fin)
-        app_logf("player", "State -> FINISHED");
 }
 
 static bool job_cancelled(unsigned int gen)
@@ -439,8 +436,7 @@ static ff_dec_status_t open_stream_direct(play_job_t *job, bool is_radio, bool u
                 const char *method = "fallback";
                 int64_t byte_off = mp3_calc_seek_offset(&meta, start_sec, job->dur_sec, &method);
                 if (byte_off > 0) {
-                    app_logf("player", "Direct MP3 seek=%ds -> offset=%lld (%s)",
-                             start_sec, (long long)byte_off, method);
+                    (void)method;
                     stream_io_t *mio = NULL;
                     int orc = stream_io_open_at(&mio, job->url, false, (uint64_t)byte_off, true,
                                                 player_ffdec_abort_cb, &job->gen);
@@ -505,10 +501,8 @@ static int open_stream_url_with_retry(play_job_t *job, const char *open_url)
         uint64_t t0 = player_monotonic_ms();
         int handle = dec.open((char *)open_url, (char *)"RESAMPLE48000", NULL, 0);
         uint64_t elapsed = player_monotonic_ms() - t0;
-        if (handle >= 0) {
-            app_logf("player", "AudioCodecOpen ok handle=%d elapsed=%llums", handle, (unsigned long long)elapsed);
+        if (handle >= 0)
             return handle;
-        }
         app_logf("player", "AudioCodecOpen failed (%d/%d) ret=%d elapsed=%llums url=%s",
                  i + 1, attempts, handle, (unsigned long long)elapsed, open_url);
         if (i + 1 < attempts)
@@ -567,7 +561,7 @@ static bool ensure_audio_out(audio_out **out_ptr, unsigned int gen, unsigned int
         } else {
             (void)app_dac_set_power(true);
             (void)app_dac_set_rate(audio_out_get_rate(*out_ptr));
-            (void)app_apply_volume(app.audio, app_get_volume());
+            (void)app_apply_volume(app.audio, app_get_local_volume());
             (void)app_dac_set_mute(false);
         }
     }
@@ -661,7 +655,6 @@ static void run_play_job(play_job_t *job, audio_out **out_ptr)
             }
             /* Immediately abort if job was cancelled while blocked inside AudioCodecOpen */
             if (job_cancelled(job->gen)) {
-                app_logf("player", "Job cancelled during AudioCodecOpen, closing handle=%d immediately", handle);
                 dec.close(handle);
                 return;
             }
@@ -673,15 +666,14 @@ static void run_play_job(play_job_t *job, audio_out **out_ptr)
             pthread_mutex_unlock(&state_lock);
         }
 
+        uint64_t t_after_open = player_monotonic_ms();
         int64_t base_ms = 0;
         uint64_t played_frames = 0;
         if (is_podcast && start_sec > 0) {
             if (did_byte_seek) {
                 base_ms = (int64_t)start_sec * 1000;
-                app_logf("player", "Byte-offset seek ready target=%ds", start_sec);
             } else if (fdec) {
                 int64_t actual_ms = 0;
-                app_logf("player", "Seek start target=%ds (ffdec)", start_sec);
                 ff_dec_status_t src = ff_dec_seek(fdec, (int64_t)start_sec * 1000, &actual_ms);
                 if (src == FFDEC_ABORTED || job_cancelled(job->gen)) {
                     ff_dec_close(fdec);
@@ -690,11 +682,11 @@ static void run_play_job(play_job_t *job, audio_out **out_ptr)
                 if (src == FFDEC_OK)
                     base_ms = actual_ms;
             } else {
-                app_logf("player", "Seek start target=%ds", start_sec);
                 uint64_t st0 = player_monotonic_ms();
                 int sr = dec.seek(handle, (double)start_sec * 1000.0);
                 uint64_t sel = player_monotonic_ms() - st0;
-                app_logf("player", "Seek target=%ds ret=%d elapsed=%llums", start_sec, sr, (unsigned long long)sel);
+                if (sr != 0)
+                    app_logf("player", "Seek target=%ds ret=%d elapsed=%llums", start_sec, sr, (unsigned long long)sel);
                 if (job_cancelled(job->gen)) {
                     dec.close(handle);
                     return;
@@ -713,6 +705,7 @@ static void run_play_job(play_job_t *job, audio_out **out_ptr)
             pthread_mutex_unlock(&state_lock);
         }
 
+        uint64_t t_after_seek = player_monotonic_ms();
         unsigned int preferred_rate = (!use_legacy_so && finfo.src_rate > 0)
                                           ? (unsigned int)finfo.src_rate
                                           : APP_AUDIO_RATE;
@@ -724,6 +717,7 @@ static void run_play_job(play_job_t *job, audio_out **out_ptr)
                 set_state(job->gen, PLAYER_ERROR, "打开音频输出失败");
             return;
         }
+        uint64_t t_after_out = player_monotonic_ms();
         unsigned int out_rate = audio_out_get_rate(*out_ptr);
         if (out_rate == 0)
             out_rate = APP_AUDIO_RATE;
@@ -765,7 +759,6 @@ static void run_play_job(play_job_t *job, audio_out **out_ptr)
                     was_paused = true;
                     pause_start_ms = player_monotonic_ms();
                     set_state(job->gen, PLAYER_PAUSED, NULL);
-                    app_logf("player", "State -> PAUSED");
                     downloader_set_playback_active(false);
                     if (is_podcast && wrote_audio) {
                         int64_t pms = base_ms + (int64_t)((played_frames * 1000ULL) / out_rate);
@@ -797,7 +790,6 @@ static void run_play_job(play_job_t *job, audio_out **out_ptr)
                             cur_pos_ms = base_ms;
                         pthread_mutex_unlock(&state_lock);
                         store_save_breakpoint(job->orig_url, job->title, job->subtitle, target, job->dur_sec);
-                        app_logf("player", "Paused seek queued target=%ds (byte-offset)", target);
                     } else if (fdec) {
                         int64_t actual_ms = 0;
                         ff_dec_status_t src = ff_dec_seek(fdec, (int64_t)target * 1000, &actual_ms);
@@ -813,7 +805,6 @@ static void run_play_job(play_job_t *job, audio_out **out_ptr)
                             pthread_mutex_unlock(&state_lock);
                             store_save_breakpoint(job->orig_url, job->title, job->subtitle,
                                                   (int)(base_ms / 1000), job->dur_sec);
-                            app_logf("player", "Paused seek ok target=%ds", target);
                         } else {
                             start_sec = target;
                             base_ms = (int64_t)target * 1000;
@@ -837,7 +828,6 @@ static void run_play_job(play_job_t *job, audio_out **out_ptr)
                                 cur_pos_ms = base_ms;
                             pthread_mutex_unlock(&state_lock);
                             store_save_breakpoint(job->orig_url, job->title, job->subtitle, target, job->dur_sec);
-                            app_logf("player", "Paused seek ok target=%ds (fiio_so)", target);
                         } else {
                             start_sec = target;
                             base_ms = (int64_t)target * 1000;
@@ -855,7 +845,6 @@ static void run_play_job(play_job_t *job, audio_out **out_ptr)
             }
             if (was_paused) {
                 was_paused = false;
-                app_logf("player", "State -> RESUMED");
                 if (pause_seek_reopen) {
                     pause_seek_reopen = false;
                     need_reopen = true;
@@ -918,7 +907,6 @@ static void run_play_job(play_job_t *job, audio_out **out_ptr)
                 if (job->dur_sec > 0 && target > job->dur_sec)
                     target = job->dur_sec;
                 if (use_mp3_byte_seek) {
-                    app_logf("player", "Byte-offset seek reopen target=%ds", target);
                     start_sec = target;
                     need_reopen = true;
                     fast_reopen = true;
@@ -937,11 +925,11 @@ static void run_play_job(play_job_t *job, audio_out **out_ptr)
                         new_base_ms = actual_ms;
                     }
                 } else {
-                    app_logf("player", "Seek start target=%ds", target);
                     uint64_t st0 = player_monotonic_ms();
                     sr = dec.seek(handle, (double)target * 1000.0);
                     uint64_t sel = player_monotonic_ms() - st0;
-                    app_logf("player", "Seek target=%ds ret=%d elapsed=%llums", target, sr, (unsigned long long)sel);
+                    if (sr != 0)
+                        app_logf("player", "Seek target=%ds ret=%d elapsed=%llums", target, sr, (unsigned long long)sel);
                     if (job_cancelled(job->gen))
                         break;
                 }
@@ -1010,7 +998,7 @@ static void run_play_job(play_job_t *job, audio_out **out_ptr)
             health_dec_ms += dt_dec;
             if (dt_dec > health_max_dec_ms)
                 health_max_dec_ms = dt_dec;
-            if (dt_dec >= 300ULL && (t_dec1 - last_slow_read_log_ms >= 2000ULL)) {
+            if (dt_dec >= 1000ULL && (t_dec1 - last_slow_read_log_ms >= 2000ULL)) {
                 last_slow_read_log_ms = t_dec1;
                 app_logf("player", "Slow decode read=%llums bytes=%d engine=%s alsa_st=%d",
                          (unsigned long long)dt_dec, bytes, fdec ? "ffdec" : "fiio_so",
@@ -1033,8 +1021,10 @@ static void run_play_job(play_job_t *job, audio_out **out_ptr)
             }
             if (bytes == DECODE_EOF) {
                 int64_t cur_ms = base_ms + (int64_t)((played_frames * 1000ULL) / out_rate);
-                app_logf("player", "DECODE_EOF after %lldms played (frames=%llu, radio_reopens=%u)",
-                         (long long)cur_ms, (unsigned long long)played_frames, radio_reopens);
+                if (is_radio || radio_reopens > 0) {
+                    app_logf("player", "DECODE_EOF after %lldms played (frames=%llu, radio_reopens=%u)",
+                             (long long)cur_ms, (unsigned long long)played_frames, radio_reopens);
+                }
                 if (is_podcast && wrote_audio) {
                     if (job->dur_sec > 0 && cur_ms < ((int64_t)job->dur_sec - 15) * 1000 &&
                         podcast_reopens < 2U) {
@@ -1108,8 +1098,12 @@ static void run_play_job(play_job_t *job, audio_out **out_ptr)
                 audio_out_close(*out_ptr);
                 *out_ptr = NULL;
                 if (was_bt) {
-                    if (ensure_audio_out(out_ptr, job->gen, preferred_rate) &&
-                        audio_out_is_bluetooth(*out_ptr)) {
+                    wireless_request_bt_check();
+                    if (ensure_audio_out(out_ptr, job->gen, preferred_rate)) {
+                        if (!audio_out_is_bluetooth(*out_ptr)) {
+                            wireless_notify_bt_audio_lost();
+                            audio_out_sync_version(*out_ptr);
+                        }
                         out_rate = audio_out_get_rate(*out_ptr);
                         if (out_rate == 0)
                             out_rate = APP_AUDIO_RATE;
@@ -1133,7 +1127,7 @@ static void run_play_job(play_job_t *job, audio_out **out_ptr)
                     if (app.audio) {
                         (void)app_dac_set_power(true);
                         (void)app_dac_set_rate(out_rate);
-                        (void)app_apply_volume(app.audio, app_get_volume());
+                        (void)app_apply_volume(app.audio, app_get_local_volume());
                         (void)app_dac_set_mute(false);
                     }
                     if (ensure_audio_out(out_ptr, job->gen, preferred_rate)) {
@@ -1254,21 +1248,23 @@ written_ok:
                                 uint64_t dsw = (fnow.swr_time_us - health_ff_prev.swr_time_us) / 1000ULL;
                                 uint64_t derr = fnow.decode_errors - health_ff_prev.decode_errors;
                                 health_ff_prev = fnow;
-                                app_logf("player", "Health (%llus) engine=ffdec(%s) frames=%llu io=%llums demux=%llums dec=%llums(max=%llu) swr=%llums wr=%llums(max=%llu) errs=%llu xruns=%u rss=%uKB",
-                                         (unsigned long long)((now_ms - health_start_ms) / 1000ULL),
-                                         fnow.codec,
-                                         (unsigned long long)health_frames,
-                                         (unsigned long long)dio,
-                                         (unsigned long long)ddm,
-                                         (unsigned long long)ddc,
-                                         (unsigned long long)health_max_dec_ms,
-                                         (unsigned long long)dsw,
-                                         (unsigned long long)health_wr_ms,
-                                         (unsigned long long)health_max_wr_ms,
-                                         (unsigned long long)derr,
-                                         hst.xrun_recoveries,
-                                         player_read_rss_kb());
-                            } else {
+                                if (derr > 0 || hst.xrun_recoveries > 0) {
+                                    app_logf("player", "Health (%llus) engine=ffdec(%s) frames=%llu io=%llums demux=%llums dec=%llums(max=%llu) swr=%llums wr=%llums(max=%llu) errs=%llu xruns=%u rss=%uKB",
+                                             (unsigned long long)((now_ms - health_start_ms) / 1000ULL),
+                                             fnow.codec,
+                                             (unsigned long long)health_frames,
+                                             (unsigned long long)dio,
+                                             (unsigned long long)ddm,
+                                             (unsigned long long)ddc,
+                                             (unsigned long long)health_max_dec_ms,
+                                             (unsigned long long)dsw,
+                                             (unsigned long long)health_wr_ms,
+                                             (unsigned long long)health_max_wr_ms,
+                                             (unsigned long long)derr,
+                                             hst.xrun_recoveries,
+                                             player_read_rss_kb());
+                                }
+                            } else if (hst.xrun_recoveries > 0) {
                                 app_logf("player", "Health (%llus) engine=fiio_so frames=%llu dec=%llums(max=%llu) wr=%llums(max=%llu) calls=%u zero=%u pos=%u xruns=%u alsa_st=%d delay=%ld rss=%uKB",
                                          (unsigned long long)((now_ms - health_start_ms) / 1000ULL),
                                          (unsigned long long)health_frames,
@@ -1288,11 +1284,20 @@ written_ok:
             }
             if (!wrote_audio) {
                 wrote_audio = true;
+                uint64_t first_now = player_monotonic_ms();
+                uint64_t open_to_sound = first_now - job_open_ms;
                 set_state(job->gen, PLAYER_PLAYING, NULL);
                 app_logf("player", "First audio playing (gen=%u, engine=%s, bt=%d, open_to_sound=%llums)",
                          job->gen, fdec ? ff_dec_codec_name(fdec) : "fiio_so",
                          audio_out_is_bluetooth(*out_ptr) ? 1 : 0,
-                         (unsigned long long)(player_monotonic_ms() - job_open_ms));
+                         (unsigned long long)open_to_sound);
+                if (open_to_sound >= 5000ULL) {
+                    app_logf("player", "Slow open breakdown (open=%llums, seek=%llums, out=%llums, first_pcm=%llums)",
+                             (unsigned long long)(t_after_open - job_open_ms),
+                             (unsigned long long)(t_after_seek - t_after_open),
+                             (unsigned long long)(t_after_out - t_after_seek),
+                             (unsigned long long)(first_now - t_after_out));
+                }
             }
             int64_t pos_ms = base_ms + (int64_t)((played_frames * 1000ULL) / out_rate);
             pthread_mutex_lock(&state_lock);
@@ -1356,7 +1361,7 @@ static void *play_worker_main(void *arg)
             }
             if (app_dac_is_powered()) {
                 struct timespec ts;
-                clock_gettime(CLOCK_REALTIME, &ts);
+                clock_gettime(job_cond_monotonic ? CLOCK_MONOTONIC : CLOCK_REALTIME, &ts);
                 ts.tv_sec += 5;
                 int wr = pthread_cond_timedwait(&job_cond, &job_lock, &ts);
                 if (wr == ETIMEDOUT && !pending_job && !atomic_load(&shutdown_flag)) {
@@ -1508,7 +1513,6 @@ void player_request_seek(int sec)
         sec = 0;
     atomic_store(&seek_target_sec, sec);
     atomic_store(&seek_flag, true);
-    app_logf("player", "Seek requested target=%ds", sec);
 }
 
 void player_seek_relative(int delta_sec)
@@ -1534,6 +1538,7 @@ void player_get_snapshot(player_snapshot_t *out)
         return;
     pthread_mutex_lock(&state_lock);
     out->state = cur_state;
+    out->gen = atomic_load(&active_gen);
     out->pos_sec = (int)(cur_pos_ms / 1000);
     out->dur_sec = cur_dur_sec;
     out->bt_active = cur_bt_active || audio_out_bluetooth_active();
@@ -1546,6 +1551,18 @@ void player_get_snapshot(player_snapshot_t *out)
 
 int player_init(void)
 {
+    if (!job_cond_inited) {
+        pthread_condattr_t attr;
+        if (pthread_condattr_init(&attr) == 0) {
+            if (pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0 &&
+                pthread_cond_init(&job_cond, &attr) == 0) {
+                job_cond_monotonic = true;
+            }
+            pthread_condattr_destroy(&attr);
+        }
+        job_cond_inited = true;
+    }
+
     atomic_store(&shutdown_flag, false);
     atomic_store(&worker_exited, false);
     quick_exit_needed = false;
@@ -1563,7 +1580,6 @@ bool player_needs_quick_exit(void)
 
 void player_shutdown(void)
 {
-    uint64_t t0 = player_monotonic_ms();
     save_current_breakpoint_sync();
     atomic_store(&shutdown_flag, true);
     atomic_store(&stop_flag, true);
@@ -1588,7 +1604,6 @@ void player_shutdown(void)
             pthread_join(worker_thread, NULL);
             worker_running = false;
             unload_decoder();
-            app_logf("player", "Shutdown clean in %llums", (unsigned long long)(player_monotonic_ms() - t0));
         } else {
             app_logf("player", "Shutdown timeout (1500ms), detaching blocked worker thread for fast exit");
             pthread_detach(worker_thread);
@@ -1597,6 +1612,5 @@ void player_shutdown(void)
         }
     } else {
         unload_decoder();
-        app_logf("player", "Shutdown clean in %llums", (unsigned long long)(player_monotonic_ms() - t0));
     }
 }

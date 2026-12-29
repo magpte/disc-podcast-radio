@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import http.server
+import json
 import os
 import socketserver
 import ssl
@@ -8,6 +9,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 
 PAYLOAD = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!@#$%^&*()_+-=[]{}"
 BIG_256K = b"A" * (256 * 1024)
@@ -148,6 +150,167 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(BIG_256K)))
             self.end_headers()
             self.wfile.write(BIG_256K)
+        elif path == "/search":
+            port = self.server.server_address[1]
+            parsed = urllib.parse.urlparse(self.path)
+            qs = urllib.parse.parse_qs(parsed.query)
+            term = qs.get("term", [""])[0]
+            payload = {
+                "resultCount": 2,
+                "results": [
+                    {
+                        "collectionId": 1256399960,
+                        "collectionName": f"搜索:{term}",
+                        "artistName": "测试主播",
+                        "primaryGenreName": "社会与文化",
+                        "trackCount": 42,
+                        "feedUrl": f"http://127.0.0.1:{port}/feed.xml",
+                    },
+                    {
+                        "collectionId": 1256399961,
+                        "collectionName": "重复RSS项",
+                        "artistName": "主播2",
+                        "primaryGenreName": "科技",
+                        "trackCount": 5,
+                        "feedUrl": f"http://127.0.0.1:{port}/feed.xml",
+                    },
+                ],
+            }
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif path in ("/cn/rss/toppodcasts/limit=30/json", "/cn/rss/toppodcasts/limit=30/genre=1318/json"):
+            payload = {
+                "feed": {
+                    "entry": [
+                        {
+                            "id": {"attributes": {"im:id": "1498541229"}},
+                            "im:name": {"label": "硅谷101"},
+                            "im:artist": {"label": "泓君"},
+                            "category": {"attributes": {"label": "科技"}},
+                        },
+                        {
+                            "id": {"attributes": {"im:id": "999999999"}},
+                            "im:name": {"label": "无RSS节目"},
+                            "im:artist": {"label": "独占主播"},
+                            "category": {"attributes": {"label": "科技"}},
+                        },
+                    ]
+                }
+            }
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif path == "/huge_feed.xml":
+            pad = "X" * 40000
+            parts = ['<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>HugeFeed</title>']
+            for i in range(250):
+                parts.append(
+                    f'<item><title>HugeEp{i}</title>'
+                    f'<description>{pad}</description>'
+                    f'<enclosure url="https://cdn.test/h{i}.mp3" type="audio/mpeg"/></item>'
+                )
+            parts.append('</channel></rss>')
+            body = "".join(parts).encode("utf-8")
+            assert len(body) > 9 * 1024 * 1024
+            self.send_response(200)
+            self.send_header("Content-Type", "application/xml; charset=utf-8")
+            self.send_header("ETag", '"huge-v1"')
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            try:
+                mv = memoryview(body)
+                for off in range(0, len(body), 65536):
+                    self.wfile.write(mv[off:off + 65536])
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+        elif path == "/xyz_403":
+            body = b'<!doctype html><html lang="zh-CN"><head><title>403</title></head><body>403 FORBIDDEN</body></html>'
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif path == "/lookup":
+            port = self.server.server_address[1]
+            parsed = urllib.parse.urlparse(self.path)
+            qs = urllib.parse.parse_qs(parsed.query)
+            pid = qs.get("id", [""])[0]
+            want_ep = qs.get("entity", [""])[0] == "podcastEpisode"
+            if pid == "1498541229":
+                results = [
+                    {
+                        "wrapperType": "collection",
+                        "collectionId": 1498541229,
+                        "collectionName": "硅谷101",
+                        "artistName": "泓君",
+                        "primaryGenreName": "科技",
+                        "trackCount": 100,
+                        "feedUrl": f"http://127.0.0.1:{port}/feed.xml",
+                    }
+                ]
+                if want_ep:
+                    results.append({
+                        "wrapperType": "podcastEpisode",
+                        "trackName": "硅谷Ep1",
+                        "trackTimeMillis": 2400000,
+                        "episodeUrl": f"http://127.0.0.1:{port}/range",
+                    })
+                payload = {"resultCount": len(results), "results": results}
+            elif pid == "1668626930":
+                results = [
+                    {
+                        "wrapperType": "collection",
+                        "collectionId": 1668626930,
+                        "collectionName": "霓达播客",
+                        "artistName": "Nida",
+                        "primaryGenreName": "犯罪纪实",
+                        "trackCount": 166,
+                        "feedUrl": "https://feed.xyzfm.space/xlgejk3wbj8q",
+                    }
+                ]
+                if want_ep:
+                    results.append({
+                        "wrapperType": "podcastEpisode",
+                        "trackName": "霓达测试单集",
+                        "trackTimeMillis": 3360000,
+                        "episodeUrl": "https://media.xyzcdn.net/test.m4a",
+                    })
+                payload = {"resultCount": len(results), "results": results}
+            elif pid == "420929545":
+                results = [
+                    {
+                        "wrapperType": "collection",
+                        "collectionId": 420929545,
+                        "collectionName": "Money Talks",
+                        "artistName": "Economist",
+                        "primaryGenreName": "商业",
+                        "trackCount": 50,
+                        "feedUrl": f"http://127.0.0.1:{port}/xyz_403",
+                    }
+                ]
+                if want_ep:
+                    results.append({
+                        "wrapperType": "podcastEpisode",
+                        "trackName": "Fallback Ep",
+                        "trackTimeMillis": 1800000,
+                        "episodeUrl": "https://sphinx.acast.com/test.mp3",
+                    })
+                payload = {"resultCount": len(results), "results": results}
+            else:
+                payload = {"resultCount": 0, "results": []}
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
         else:
             self.send_response(404)
             self.end_headers()
@@ -189,6 +352,7 @@ def main():
             [os.path.join(build_dir, "test_store_rss"), tmp, base],
             [os.path.join(build_dir, "test_mp3_hls"), base],
             [os.path.join(build_dir, "test_downloader"), tmp, base],
+            [os.path.join(build_dir, "test_discover_pinyin"), tmp, base],
         ]
         for cmd in tests:
             print(f"=== Running {os.path.basename(cmd[0])} ===")
