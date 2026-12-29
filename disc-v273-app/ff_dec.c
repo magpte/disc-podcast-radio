@@ -162,6 +162,8 @@ struct ff_dec {
     unsigned int stage_cap;
     unsigned int stage_pos;
     unsigned int stage_len;
+    unsigned int discard_ms;
+    unsigned int discard_frames;
 
     uint64_t open_connect_ms;
     uint64_t open_first_byte_ms;
@@ -693,6 +695,14 @@ static ff_dec_status_t convert_frame_to_stage(ff_dec_t *dec, const AVFrame *fram
     return FFDEC_OK;
 }
 
+void ff_dec_set_discard_ms(ff_dec_t *dec, unsigned int ms)
+{
+    if (!dec)
+        return;
+    dec->discard_ms = ms;
+    dec->discard_frames = 0;
+}
+
 ff_dec_status_t ff_dec_read(ff_dec_t *dec, int32_t *pcm_out,
                             unsigned int max_frames, unsigned int *frames_out)
 {
@@ -701,6 +711,12 @@ ff_dec_status_t ff_dec_read(ff_dec_t *dec, int32_t *pcm_out,
     if (!dec || !pcm_out || max_frames == 0)
         return FFDEC_ERR_IO;
 
+    if (dec->discard_ms > 0) {
+        unsigned int rate = (dec->dst_rate > 0) ? (unsigned int)dec->dst_rate : (unsigned int)FFDEC_DST_RATE;
+        dec->discard_frames = (unsigned int)(((uint64_t)dec->discard_ms * (uint64_t)rate) / 1000ULL);
+        dec->discard_ms = 0;
+    }
+
     unsigned int written = 0;
     while (written < max_frames) {
         if (ff_aborted(dec))
@@ -708,6 +724,12 @@ ff_dec_status_t ff_dec_read(ff_dec_t *dec, int32_t *pcm_out,
 
         if (dec->stage_pos < dec->stage_len) {
             unsigned int avail = dec->stage_len - dec->stage_pos;
+            if (dec->discard_frames > 0) {
+                unsigned int drop = (avail < dec->discard_frames) ? avail : dec->discard_frames;
+                dec->stage_pos += drop;
+                dec->discard_frames -= drop;
+                continue;
+            }
             unsigned int take = max_frames - written;
             if (take > avail)
                 take = avail;
@@ -862,6 +884,8 @@ ff_dec_status_t ff_dec_seek(ff_dec_t *dec, int64_t target_ms, int64_t *actual_ms
     dec->swr_flushed = false;
     dec->stage_pos = 0;
     dec->stage_len = 0;
+    dec->discard_ms = 55U;
+    dec->discard_frames = 0;
     if (dec->swr)
         ff.swr_free(&dec->swr);
 

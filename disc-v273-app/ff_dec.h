@@ -69,6 +69,9 @@ ff_dec_status_t ff_dec_open_io(ff_dec_t **out, stream_io_t *io, const char *hint
 /* Configure target output sample rate (Hz); defaults to 48000. */
 void ff_dec_set_output_rate(ff_dec_t *dec, int dst_rate);
 
+/* Discard leading decoded audio after seek/byte-range jump to suppress priming glitches. */
+void ff_dec_set_discard_ms(ff_dec_t *dec, unsigned int ms);
+
 /* Decode interleaved stereo dst_rate S32_LE PCM into pcm_out (up to max_frames). */
 ff_dec_status_t ff_dec_read(ff_dec_t *dec, int32_t *pcm_out,
                             unsigned int max_frames, unsigned int *frames_out);

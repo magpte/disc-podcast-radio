@@ -568,7 +568,8 @@ static bool ensure_audio_out(audio_out **out_ptr, unsigned int gen, unsigned int
             (void)app_dac_set_power(true);
             (void)app_dac_set_rate(audio_out_get_rate(*out_ptr));
             (void)app_apply_volume(app.audio, app_get_local_volume());
-            (void)app_dac_set_mute(false);
+            if (!audio_out_local_unmute_pending(*out_ptr))
+                (void)app_dac_set_mute(false);
         }
     }
     pthread_mutex_lock(&state_lock);
@@ -696,6 +697,8 @@ static bool player_sync_output_pipeline(audio_out **out_ptr, unsigned int gen,
 
     if (fdec)
         ff_dec_set_output_rate(fdec, (int)dec_rate);
+    if (*out_ptr)
+        audio_out_trigger_fade_in(*out_ptr);
 
     if (pipe) {
         pipe->dec_rate = dec_rate;
@@ -786,6 +789,8 @@ static void run_play_job(play_job_t *job, audio_out **out_ptr,
                 set_state(job->gen, PLAYER_ERROR, "无法打开音频流");
                 downloader_set_playback_active(false);
                 return;
+            } else if (fdec && did_byte_seek) {
+                ff_dec_set_discard_ms(fdec, 85U);
             }
         }
 

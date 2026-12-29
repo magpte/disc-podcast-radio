@@ -25,6 +25,7 @@
 #define BT_WRITE_WAIT_MS 50
 #define BT_WRITE_STALL_TIMEOUT_MS 3000ULL
 #define BT_RAMP_FRAMES 384U
+#define BT_FADEIN_FRAMES 960U /* ~20 ms fade-in on open/reset/toggle */
 #define BT_SCALE_CHUNK 512U
 
 /* Perceptual BT curve: v=0 mute, v=1..120 spans -40.0 dB .. 0.0 dB (~0.336 dB/step), max 1.0 (zero clipping) */
@@ -78,6 +79,8 @@ struct audio_out {
     unsigned int total_xruns;
     uint32_t bt_cur_gain_q16;
     bool bt_gain_init;
+    bool bt_fade_in;
+    bool local_unmute_pending;
     unsigned int local_fade_pos;
     unsigned int local_fade_len;
     struct pcm *local;
@@ -269,6 +272,34 @@ static struct pcm *open_local(unsigned int rate)
 static int write_local(audio_out *out, const int32_t *frames, unsigned int count)
 {
     int32_t ramped[512U * CHANNELS];
+    if (out->local_unmute_pending) {
+        /* Prime ~60 ms of silence to start I2S DMA/BCLK/LRCLK before unmuting CS43131. */
+        memset(ramped, 0, sizeof(ramped));
+        unsigned int prime_left = (out->rate / 50U) * 3U;
+        if (prime_left < 512U)
+            prime_left = 512U;
+        while (prime_left > 0) {
+            unsigned int n = prime_left > 512U ? 512U : prime_left;
+            int pw = pcm_writei(out->local, ramped, n);
+            if (pw < 0) {
+                if (pw == -EPIPE) {
+                    pcm_close(out->local);
+                    out->local = open_local_impl(out->rate, false);
+                    if (!out->local)
+                        return -1;
+                    continue;
+                }
+                return -1;
+            }
+            if (pw == 0)
+                break;
+            prime_left -= (unsigned int)pw;
+        }
+        usleep(15000);
+        (void)app_dac_set_mute(false);
+        out->local_unmute_pending = false;
+        out->local_fade_pos = 0;
+    }
     unsigned int xrun_retries = 0;
     while (count) {
         const int32_t *src = frames;
@@ -362,7 +393,8 @@ static int write_bluetooth(audio_out *out, const int32_t *frames, unsigned int c
         } else {
             int32_t diff = (int32_t)target - (int32_t)cur;
             uint32_t abs_diff = diff < 0 ? (uint32_t)(-diff) : (uint32_t)diff;
-            uint32_t step = (abs_diff + BT_RAMP_FRAMES - 1U) / BT_RAMP_FRAMES;
+            unsigned int ramp_frames = out->bt_fade_in ? BT_FADEIN_FRAMES : BT_RAMP_FRAMES;
+            uint32_t step = (abs_diff + ramp_frames - 1U) / ramp_frames;
             if (step == 0)
                 step = 1;
             for (unsigned int f = 0; f < chunk; ++f) {
@@ -375,6 +407,8 @@ static int write_bluetooth(audio_out *out, const int32_t *frames, unsigned int c
                 scaled[base + 1] = (int32_t)(((int64_t)frames[base + 1] * (int64_t)cur) >> 16);
             }
             out->bt_cur_gain_q16 = cur;
+            if (cur == target)
+                out->bt_fade_in = false;
             src = scaled;
         }
 
@@ -557,6 +591,7 @@ audio_out *audio_out_open_ex(unsigned int preferred_rate, audio_out_abort_fn abo
             out->bluetooth = true;
             out->bt_cur_gain_q16 = 0;
             out->bt_gain_init = true;
+            out->bt_fade_in = true;
             return out;
         }
         if (abort_cb && abort_cb(abort_ctx)) {
@@ -591,6 +626,7 @@ audio_out *audio_out_open_ex(unsigned int preferred_rate, audio_out_abort_fn abo
         cands[ncand++] = APP_AUDIO_RATE;
 
     (void)app_dac_set_power(true);
+    (void)app_dac_set_mute(true);
     unsigned int chosen_rate = wired_rate;
     for (unsigned int i = 0; i < ncand; ++i) {
         unsigned int r = cands[i];
@@ -607,10 +643,11 @@ audio_out *audio_out_open_ex(unsigned int preferred_rate, audio_out_abort_fn abo
         return NULL;
     }
     out->rate = chosen_rate;
+    out->local_unmute_pending = true;
     out->local_fade_pos = 0;
-    out->local_fade_len = chosen_rate / 125U; /* ~8 ms soft fade-in */
-    if (out->local_fade_len < 64U)
-        out->local_fade_len = 64U;
+    out->local_fade_len = chosen_rate / 50U; /* ~20 ms soft fade-in */
+    if (out->local_fade_len < 128U)
+        out->local_fade_len = 128U;
     return out;
 }
 
@@ -622,6 +659,24 @@ audio_out *audio_out_open(unsigned int rate)
 bool audio_out_is_bluetooth(const audio_out *out)
 {
     return out && out->bluetooth;
+}
+
+bool audio_out_local_unmute_pending(const audio_out *out)
+{
+    return out && !out->bluetooth && out->local_unmute_pending;
+}
+
+void audio_out_trigger_fade_in(audio_out *out)
+{
+    if (!out)
+        return;
+    if (out->bluetooth) {
+        out->bt_cur_gain_q16 = 0;
+        out->bt_gain_init = true;
+        out->bt_fade_in = true;
+    } else {
+        out->local_fade_pos = 0;
+    }
 }
 
 unsigned int audio_out_get_rate(const audio_out *out)
@@ -664,6 +719,7 @@ int audio_out_reset(audio_out *out)
         return -1;
     out->bt_cur_gain_q16 = 0;
     out->bt_gain_init = true;
+    out->bt_fade_in = true;
     out->local_fade_pos = 0;
     if (out->bluetooth) {
         (void)alsa.pcm_drop(out->remote);

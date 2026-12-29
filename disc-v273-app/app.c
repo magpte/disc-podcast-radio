@@ -493,7 +493,7 @@ int app_dac_set_power(bool powered)
         if (!dac_muted) {
             (void)disc_hw_audio_set_mute(app.audio, 1);
             dac_muted = true;
-            usleep(12000);
+            usleep(25000);
         }
         r = disc_hw_audio_set_power(app.audio, 0);
         if (r == 0)
@@ -531,7 +531,7 @@ int app_dac_set_rate(unsigned int rate_hz)
     if (!dac_muted) {
         (void)disc_hw_audio_set_mute(app.audio, 1);
         dac_muted = true;
-        usleep(12000);
+        usleep(25000);
     }
     r = disc_hw_audio_set_rate(app.audio, rate_hz);
     if (r == 0)
@@ -551,7 +551,7 @@ int app_dac_set_mute(bool muted)
     if (r == 0) {
         dac_muted = muted;
         if (muted)
-            usleep(12000);
+            usleep(25000);
     }
     pthread_mutex_unlock(&dac_lock);
     return r;

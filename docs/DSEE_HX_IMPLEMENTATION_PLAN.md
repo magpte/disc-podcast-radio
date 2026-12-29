@@ -443,6 +443,20 @@ void dsee_stage_force_bypass(dsee_stage_t *st, const char *reason);
    - 宿主机 ASan/UBSan：`6/6` 套件全部 PASS（`test_strong_profile_level_8` 覆盖 `MP3 128k` `10->8`、`MP3 320k 48k + 2x` `12->8`、`768` 帧冲刷/复位/无全局泄漏；`test_store_rss` 覆盖 `dsee_mode` `0..3` 与 `dsee_upsample` 布尔持久化）。
    - MIPS32r2 构建：`out/v273_tfcard/apps/podcast_radio/podcast_radio` = **`2,208,376 B`**（`text=1,874,214 B`、`data=47,224 B`、`bss=1,211,376 B`、`dec=3,132,814 B`）；新增/修改文件 0 警告；`GLIBC_2.28 <= 2.29` PASS；`DT_NEEDED` PASS。
 
+### 残余切换 / 快进异响深度修复（2026-12-29 22:04 日志复核）
+
+1. **残余异响根因（基于 `e:\DISC\log\native-player.log` 21:47–22:03 与 `libdisc_hw.so.1` 反汇编）**：
+   - `ensure_audio_out()` 在 `pcm_open()` 后、ALSA I2S DMA/BCLK/LRCLK 尚未启动前即解除 CS43131 静音（日志 `21:58:53.481 alsa_st=1` 可见），产生时钟启动噗声；且 `12 ms` 静音等待余量偏紧。
+   - `ff_dec_seek()` 与 MP3 字节跳转（`did_byte_seek`）后，解码器吐出的前 2–3 帧存在损坏的 MDCT 重叠相加 / 缺失位池残帧，导致有线与蓝牙在 Seek 后均出现咔哒声并激振 DSEE IIR。
+   - 实时切换 DSEE 档位（同采样率未重开 PCM）未触发淡入；`8 ms` 淡入在陡峭处仍偏短。
+2. **修复要点**：
+   - `app.c`：CS43131 软静音等待从 `12 ms` 增至 **`25 ms`**（仅在 `false -> true` 切换时等待）。
+   - `audio_out.{h,c}` + `player.c`：有线打开时保持静音，直到 `write_local()` 先写入 **`~60 ms` 全零**（启动 I2S DMA/时钟）+ `usleep(15000)` 锁定后再 `app_dac_set_mute(false)`；有线与蓝牙淡入均扩至 **`~20 ms`**（有线 `rate / 50U`，蓝牙 `BT_FADEIN_FRAMES = 960U`，旋钮调音仍保留 `384` 帧）；`player_sync_output_pipeline()` 每次重配均调用 `audio_out_trigger_fade_in()`；XRUN 重开保持快路径（不重新阻塞灌静音）。
+   - `ff_dec.{h,c}` + `player.c`：新增 `ff_dec_set_discard_ms()`（在 `ff_dec_read()` 内按最终 `dst_rate` 懒换算丢弃帧数）；`ff_dec_seek()` 后丢弃 **`55 ms`** priming 残帧，MP3 字节跳转（`did_byte_seek`）后丢弃 **`85 ms`** 位池残帧（正常从 `0 s` 起播不裁剪）。
+3. **验证与产物**：
+   - 宿主机 ASan/UBSan：`6/6` 套件全部 PASS；新增/修改文件 0 警告。
+   - MIPS32r2 构建：`out/v273_tfcard/apps/podcast_radio/podcast_radio` = **`2,208,612 B`**（较 `a2805c5` `+236 B`），`text=1,874,887 B`、`data=47,236 B`、`bss=1,211,376 B`、`dec=3,133,499 B`；`GLIBC_2.28 <= 2.29` PASS；`DT_NEEDED` PASS。
+
 ---
 
 ## 5. 涉及文件清单与改动范围总表
