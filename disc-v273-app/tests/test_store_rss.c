@@ -156,11 +156,9 @@ int main(int argc, char **argv)
         assert(store_set_dsee_mode(4) && store_get_dsee_mode() == 0);
         assert(store_set_dsee_mode(99) && store_get_dsee_mode() == 0);
         assert(store_set_dsee_mode(-3) && store_get_dsee_mode() == 0);
-        assert(store_get_dsee_upsample() == 0);
-        assert(store_set_dsee_upsample(1) && store_get_dsee_upsample() == 1);
-        assert(store_set_dsee_upsample(2) && store_get_dsee_upsample() == 2);
-        assert(store_set_dsee_upsample(9) && store_get_dsee_upsample() == 0);
-        assert(store_set_dsee_upsample(-1) && store_get_dsee_upsample() == 0);
+        assert(!store_get_dsee_upsample());
+        assert(store_set_dsee_upsample(true) && store_get_dsee_upsample());
+        assert(store_set_dsee_upsample(false) && !store_get_dsee_upsample());
         assert(store_set_bt_codec("AAC"));
         store_get_bt_codec(codec, sizeof(codec));
         assert(strcmp(codec, "aac") == 0);

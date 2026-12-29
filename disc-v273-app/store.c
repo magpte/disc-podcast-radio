@@ -761,24 +761,17 @@ bool store_set_dsee_mode(int mode)
     return store_kv_set("dsee_mode", buf);
 }
 
-int store_get_dsee_upsample(void)
+bool store_get_dsee_upsample(void)
 {
-    char buf[32];
+    char buf[16];
     if (!store_kv_get("dsee_upsample", buf, sizeof(buf)) || !buf[0])
-        return 0;
-    char *ep = NULL;
-    long v = strtol(buf, &ep, 10);
-    if (ep == buf || v < 0 || v > 2)
-        return 0;
-    return (int)v;
+        return false;
+    return strcmp(buf, "1") == 0;
 }
 
-bool store_set_dsee_upsample(int upsample)
+bool store_set_dsee_upsample(bool enable)
 {
-    int norm = (upsample >= 0 && upsample <= 2) ? upsample : 0;
-    char buf[32];
-    snprintf(buf, sizeof(buf), "%d", norm);
-    return store_kv_set("dsee_upsample", buf);
+    return store_kv_set("dsee_upsample", enable ? "1" : "0");
 }
 
 bool store_list_podcast_meta(store_podcast_meta_t **out_arr, unsigned int *out_count)

@@ -60,8 +60,6 @@ int dsee_stage_clamp_mode(int mode)
         return (int)DSEE_MODE_F76;
     if (mode == (int)DSEE_MODE_HX_2X)
         return (int)DSEE_MODE_HX_2X;
-    if (mode == (int)DSEE_MODE_HX_4X)
-        return (int)DSEE_MODE_HX_4X;
     return (int)DSEE_MODE_OFF;
 }
 
@@ -70,7 +68,6 @@ const char *dsee_stage_mode_name(dsee_mode_t mode)
     switch (mode) {
     case DSEE_MODE_F76:   return "f76";
     case DSEE_MODE_HX_2X: return "2x";
-    case DSEE_MODE_HX_4X: return "4x";
     default:              return "off";
     }
 }
@@ -96,34 +93,11 @@ const char *dsee_stage_profile_name(dsee_profile_t profile)
     }
 }
 
-int dsee_stage_clamp_upsample(int upsample)
-{
-    if (upsample == (int)DSEE_UPSAMPLE_2X)
-        return (int)DSEE_UPSAMPLE_2X;
-    if (upsample == (int)DSEE_UPSAMPLE_4X)
-        return (int)DSEE_UPSAMPLE_4X;
-    return (int)DSEE_UPSAMPLE_OFF;
-}
-
-const char *dsee_stage_upsample_name(dsee_upsample_t upsample)
-{
-    switch (upsample) {
-    case DSEE_UPSAMPLE_2X: return "2x";
-    case DSEE_UPSAMPLE_4X: return "4x";
-    default:               return "off";
-    }
-}
-
-dsee_mode_t dsee_stage_effective_user_mode(dsee_profile_t profile, dsee_upsample_t upsample)
+dsee_mode_t dsee_stage_effective_user_mode(dsee_profile_t profile, bool upsample_2x)
 {
     if (dsee_stage_clamp_profile((int)profile) == (int)DSEE_PROFILE_OFF)
         return DSEE_MODE_OFF;
-    int up = dsee_stage_clamp_upsample((int)upsample);
-    if (up == (int)DSEE_UPSAMPLE_4X)
-        return DSEE_MODE_HX_4X;
-    if (up == (int)DSEE_UPSAMPLE_2X)
-        return DSEE_MODE_HX_2X;
-    return DSEE_MODE_F76;
+    return upsample_2x ? DSEE_MODE_HX_2X : DSEE_MODE_F76;
 }
 
 bool dsee_stage_codec_supported(const char *codec)
@@ -176,17 +150,6 @@ unsigned int dsee_stage_plan_rates(dsee_mode_t mode, const char *codec,
     unsigned int base_rate = (src_rate % 4000 != 0) ? 44100U : 48000U;
     if (dec_rate_out)
         *dec_rate_out = base_rate;
-
-    if (mode == DSEE_MODE_HX_4X) {
-        if (!is_bluetooth) {
-            if (eff_mode_out) *eff_mode_out = DSEE_MODE_HX_4X;
-            if (reason_out) *reason_out = "ok_4x";
-            return base_rate * 4U;
-        }
-        if (eff_mode_out) *eff_mode_out = DSEE_MODE_F76;
-        if (reason_out) *reason_out = "bt_no_upsample";
-        return base_rate;
-    }
 
     if (mode == DSEE_MODE_HX_2X) {
         if (!is_bluetooth) {
@@ -299,20 +262,7 @@ bool dsee_stage_configure(dsee_stage_t *st, const dsee_stage_cfg_t *cfg,
 
     /* Validate actual audio_out & decoder rates (handle DAC fallback cleanly). */
     bool valid_base = (cfg->dec_rate == 44100 || cfg->dec_rate == 48000);
-    if (planned_eff == DSEE_MODE_HX_4X) {
-        if (valid_base && cfg->out_rate == cfg->dec_rate * 4) {
-            reason = "ok_4x";
-        } else if (valid_base && cfg->out_rate == cfg->dec_rate * 2) {
-            planned_eff = DSEE_MODE_HX_2X;
-            reason = "dac_fallback_2x";
-        } else if (valid_base && cfg->out_rate == cfg->dec_rate) {
-            planned_eff = DSEE_MODE_F76;
-            reason = cfg->is_bluetooth ? "bt_no_upsample" : "dac_fallback";
-        } else {
-            set_reason(st->bypass_reason, sizeof(st->bypass_reason), "rate_mismatch", reason_out);
-            return false;
-        }
-    } else if (planned_eff == DSEE_MODE_HX_2X) {
+    if (planned_eff == DSEE_MODE_HX_2X) {
         if (valid_base && cfg->out_rate == cfg->dec_rate * 2) {
             reason = "ok_2x";
         } else if (valid_base && cfg->out_rate == cfg->dec_rate) {
@@ -379,8 +329,7 @@ bool dsee_stage_configure(dsee_stage_t *st, const dsee_stage_cfg_t *cfg,
     if (dcfg.src != cfg->dec_rate || dcfg.dst != cfg->out_rate ||
         dcfg.rs_in != (int)DSEE_STAGE_HOP_FRAMES || dcfg.rs_out <= 0 ||
         (dcfg.rs_out != (int)DSEE_STAGE_HOP_FRAMES &&
-         dcfg.rs_out != (int)(DSEE_STAGE_HOP_FRAMES * 2U) &&
-         dcfg.rs_out != (int)(DSEE_STAGE_HOP_FRAMES * 4U))) {
+         dcfg.rs_out != (int)(DSEE_STAGE_HOP_FRAMES * 2U))) {
         set_reason(st->bypass_reason, sizeof(st->bypass_reason), "cfg_mismatch", reason_out);
         return false;
     }
@@ -413,8 +362,7 @@ bool dsee_stage_configure(dsee_stage_t *st, const dsee_stage_cfg_t *cfg,
         if (dcfg.src != cfg->dec_rate || dcfg.dst != cfg->out_rate ||
             dcfg.rs_in != (int)DSEE_STAGE_HOP_FRAMES || dcfg.rs_out <= 0 ||
             (dcfg.rs_out != (int)DSEE_STAGE_HOP_FRAMES &&
-             dcfg.rs_out != (int)(DSEE_STAGE_HOP_FRAMES * 2U) &&
-             dcfg.rs_out != (int)(DSEE_STAGE_HOP_FRAMES * 4U))) {
+             dcfg.rs_out != (int)(DSEE_STAGE_HOP_FRAMES * 2U))) {
             set_reason(st->bypass_reason, sizeof(st->bypass_reason), "cfg_mismatch", reason_out);
             return false;
         }
@@ -442,12 +390,9 @@ bool dsee_stage_configure(dsee_stage_t *st, const dsee_stage_cfg_t *cfg,
     st->rs_out = dcfg.rs_out;
     st->level = (int)lv;
     st->level_override = applied_override;
-    if (dcfg.f80 != 0 && dcfg.rs_out == (int)(DSEE_STAGE_HOP_FRAMES * 4U))
-        st->eff_mode = DSEE_MODE_HX_4X;
-    else if (dcfg.f80 != 0 && dcfg.rs_out == (int)(DSEE_STAGE_HOP_FRAMES * 2U))
-        st->eff_mode = DSEE_MODE_HX_2X;
-    else
-        st->eff_mode = DSEE_MODE_F76;
+    st->eff_mode = (dcfg.f80 != 0 && dcfg.rs_out == (int)(DSEE_STAGE_HOP_FRAMES * 2U))
+                       ? DSEE_MODE_HX_2X
+                       : DSEE_MODE_F76;
     st->active = true;
     reset_dsp_state(st);
     set_reason(st->bypass_reason, sizeof(st->bypass_reason), reason, reason_out);

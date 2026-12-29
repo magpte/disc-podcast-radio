@@ -90,7 +90,7 @@ static atomic_int seek_target_sec;
 static atomic_bool shutdown_flag;
 static atomic_bool worker_exited;
 static atomic_int dsee_req_mode;
-static atomic_int dsee_req_upsample;
+static atomic_bool dsee_req_upsample;
 static bool quick_exit_needed;
 
 static pthread_t worker_thread;
@@ -582,7 +582,7 @@ typedef struct {
     unsigned int dec_rate;
     unsigned int out_rate;
     int applied_profile;
-    int applied_upsample;
+    bool applied_upsample;
     bool dsee_active;
     dsee_mode_t eff_mode;
 } player_pipeline_t;
@@ -625,8 +625,8 @@ static bool player_sync_output_pipeline(audio_out **out_ptr, unsigned int gen,
                                         player_pipeline_t *pipe)
 {
     int req_prof = dsee_stage_clamp_profile(atomic_load(&dsee_req_mode));
-    int req_up = dsee_stage_clamp_upsample(atomic_load(&dsee_req_upsample));
-    dsee_mode_t req_mode = dsee_stage_effective_user_mode((dsee_profile_t)req_prof, (dsee_upsample_t)req_up);
+    bool req_up = atomic_load(&dsee_req_upsample);
+    dsee_mode_t req_mode = dsee_stage_effective_user_mode((dsee_profile_t)req_prof, req_up);
     int cap = dsee_stage_clamp_mode(max_mode);
     int user_mode = ((int)req_mode < cap) ? (int)req_mode : cap;
     bool plan_bt = audio_out_bluetooth_active();
@@ -708,9 +708,9 @@ static bool player_sync_output_pipeline(audio_out **out_ptr, unsigned int gen,
     publish_dsee_state(gen, active, eff, out_rate);
 
     if (req_prof != DSEE_PROFILE_OFF) {
-        app_logf("player", "DSEE cfg: prof=%s up=%s req=%s eff=%s active=%d codec=%s src=%dHz/%dch/%dkbps dec=%uHz out=%uHz bt=%d lv=%d reason=%s",
+        app_logf("player", "DSEE cfg: prof=%s up=%d req=%s eff=%s active=%d codec=%s src=%dHz/%dch/%dkbps dec=%uHz out=%uHz bt=%d lv=%d reason=%s",
                  dsee_stage_profile_name((dsee_profile_t)req_prof),
-                 dsee_stage_upsample_name((dsee_upsample_t)req_up),
+                 req_up ? 1 : 0,
                  dsee_stage_mode_name(req_mode),
                  dsee_stage_mode_name(eff),
                  active ? 1 : 0,
@@ -755,7 +755,7 @@ static void run_play_job(play_job_t *job, audio_out **out_ptr,
     bool pause_reopen_used = false;
     unsigned int runaway_reopens = 0;
     bool use_legacy_so = false;
-    int runtime_cap_mode = DSEE_MODE_HX_4X;
+    int runtime_cap_mode = DSEE_MODE_HX_2X;
     int32_t samples[BLOCK_FRAMES * PCM_CHANNELS];
     uint64_t last_bp_save_ms = player_monotonic_ms();
 
@@ -1067,7 +1067,7 @@ static void run_play_job(play_job_t *job, audio_out **out_ptr,
                          atomic_load(&dsee_req_upsample) != pipe.applied_upsample)) {
                 base_ms += (int64_t)((played_frames * 1000ULL) / out_rate);
                 played_frames = 0;
-                runtime_cap_mode = DSEE_MODE_HX_4X;
+                runtime_cap_mode = DSEE_MODE_HX_2X;
                 overload_windows = 0;
                 if (!player_sync_output_pipeline(out_ptr, job->gen, fdec, &finfo, use_legacy_so,
                                                  preferred_rate, dsee, runtime_cap_mode, &pipe)) {
@@ -1286,12 +1286,9 @@ static void run_play_job(play_job_t *job, audio_out **out_ptr,
                 if (dt_dsp > health_max_dsp_ms)
                     health_max_dsp_ms = dt_dsp;
                 if (drc != 0) {
-                    if (pipe.eff_mode == DSEE_MODE_HX_4X || pipe.eff_mode == DSEE_MODE_HX_2X) {
-                        int next_cap = (pipe.eff_mode == DSEE_MODE_HX_4X) ? DSEE_MODE_HX_2X : DSEE_MODE_F76;
-                        app_logf("player", "DSEE proc err=%d, step down %s->%s",
-                                 drc, dsee_stage_mode_name(pipe.eff_mode),
-                                 dsee_stage_mode_name((dsee_mode_t)next_cap));
-                        runtime_cap_mode = next_cap;
+                    if (pipe.eff_mode == DSEE_MODE_HX_2X) {
+                        app_logf("player", "DSEE proc err=%d, step down 2x->f76", drc);
+                        runtime_cap_mode = DSEE_MODE_F76;
                         overload_windows = 0;
                         base_ms += (int64_t)((played_frames * 1000ULL) / out_rate);
                         played_frames = 0;
@@ -1509,16 +1506,13 @@ written_ok:
                         if (dsee && pipe.dsee_active &&
                             (overload_windows >= 2U || (pst.xrun_recoveries > 0 && cpu_busy && !net_stalled))) {
                             const char *why = (pst.xrun_recoveries > 0) ? "xrun_guard" : "cpu_overload";
-                            if (pipe.eff_mode == DSEE_MODE_HX_4X || pipe.eff_mode == DSEE_MODE_HX_2X) {
-                                int next_cap = (pipe.eff_mode == DSEE_MODE_HX_4X) ? DSEE_MODE_HX_2X : DSEE_MODE_F76;
-                                app_logf("player", "DSEE step down %s->%s (%s: cpu=%llums/%llums dsp=%llums xruns=%u)",
-                                         dsee_stage_mode_name(pipe.eff_mode),
-                                         dsee_stage_mode_name((dsee_mode_t)next_cap),
+                            if (pipe.eff_mode == DSEE_MODE_HX_2X) {
+                                app_logf("player", "DSEE step down 2x->f76 (%s: cpu=%llums/%llums dsp=%llums xruns=%u)",
                                          why, (unsigned long long)pure_cpu_ms,
                                          (unsigned long long)nominal_ms,
                                          (unsigned long long)win_dsp_ms,
                                          pst.xrun_recoveries);
-                                runtime_cap_mode = next_cap;
+                                runtime_cap_mode = DSEE_MODE_F76;
                                 overload_windows = 0;
                                 base_ms += (int64_t)((played_frames * 1000ULL) / out_rate);
                                 played_frames = 0;
@@ -1897,12 +1891,12 @@ int player_get_dsee_mode(void)
     return atomic_load(&dsee_req_mode);
 }
 
-void player_set_dsee_upsample(int upsample)
+void player_set_dsee_upsample(bool enable)
 {
-    atomic_store(&dsee_req_upsample, dsee_stage_clamp_upsample(upsample));
+    atomic_store(&dsee_req_upsample, enable);
 }
 
-int player_get_dsee_upsample(void)
+bool player_get_dsee_upsample(void)
 {
     return atomic_load(&dsee_req_upsample);
 }

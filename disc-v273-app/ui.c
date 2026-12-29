@@ -2067,14 +2067,10 @@ static void set_dsee_delta(lv_event_t *e)
     update_settings_labels();
 }
 
-static void set_dsee_upsample_delta(lv_event_t *e)
+static void set_dsee_upsample_toggle(lv_event_t *e)
 {
-    int delta = (int)(intptr_t)lv_event_get_user_data(e);
-    int cur = backend_get_dsee_upsample();
-    int next = (cur + delta) % 3;
-    if (next < 0)
-        next += 3;
-    backend_request_set_dsee_upsample(next);
+    (void)e;
+    backend_request_set_dsee_upsample(!backend_get_dsee_upsample());
     update_settings_labels();
 }
 
@@ -2177,14 +2173,10 @@ static void update_settings_labels(void)
     }
     if (set_dsee_up_lbl) {
         int dm = backend_get_dsee_mode();
-        int up = backend_get_dsee_upsample();
-        const char *utxt = (up == DSEE_UPSAMPLE_4X) ? "4x"
-                         : ((up == DSEE_UPSAMPLE_2X) ? "2x" : "关");
-        lv_color_t ucol = (dm == DSEE_PROFILE_OFF || up == DSEE_UPSAMPLE_OFF)
-                              ? COL_MUTED
-                              : ((up == DSEE_UPSAMPLE_4X) ? lv_color_hex(0xFF7A45) : COL_ACCENT);
-        set_label_if_changed(set_dsee_up_lbl, utxt);
-        lv_obj_set_style_text_color(set_dsee_up_lbl, ucol, 0);
+        bool up = backend_get_dsee_upsample();
+        set_label_if_changed(set_dsee_up_lbl, up ? "2x" : "关");
+        lv_obj_set_style_text_color(set_dsee_up_lbl,
+                                    (up && dm != DSEE_PROFILE_OFF) ? COL_ACCENT : COL_MUTED, 0);
     }
     if (set_dl_limit_lbl) {
         char lbuf[16];
@@ -2327,17 +2319,13 @@ static void update_nowplaying(void)
         bool show_dsee = snap.dsee_active &&
                          (snap.state == PLAYER_PLAYING || snap.state == PLAYER_PAUSED);
         if (show_dsee) {
-            bool is_up = ((snap.dsee_eff_mode == DSEE_MODE_HX_2X &&
-                           (snap.out_rate == 88200U || snap.out_rate == 96000U)) ||
-                          (snap.dsee_eff_mode == DSEE_MODE_HX_4X &&
-                           (snap.out_rate == 176400U || snap.out_rate == 192000U)));
+            bool is_2x = (snap.dsee_eff_mode == DSEE_MODE_HX_2X &&
+                          (snap.out_rate == 88200U || snap.out_rate == 96000U));
             const char *btxt;
-            if (is_up) {
+            if (is_2x) {
                 const char *src = (is_pod && backend_is_playlist_loop_active()) ? "循环"
                                 : (is_pod ? "播客" : "电台");
-                const char *rtxt = (snap.out_rate == 192000U) ? "192k"
-                                 : ((snap.out_rate == 176400U) ? "176.4k"
-                                 : ((snap.out_rate == 96000U) ? "96k" : "88.2k"));
+                const char *rtxt = (snap.out_rate == 88200U) ? "88.2k" : "96k";
                 char bbuf[32];
                 snprintf(bbuf, sizeof(bbuf), "%s · %s", src, rtxt);
                 set_label_if_changed(np_badge_lbl, bbuf);
@@ -3932,13 +3920,13 @@ static void build_settings(void)
     make_round_btn(ds, "+", 32, COL_PANEL, COL_BORDER, font_md, set_dsee_delta, (void *)(intptr_t)1);
 
     lv_obj_t *du = make_set_row(set_list, "DSEE 升频", 54);
-    make_round_btn(du, "-", 32, COL_PANEL, COL_BORDER, font_md, set_dsee_upsample_delta, (void *)(intptr_t)(-1));
+    make_round_btn(du, "-", 32, COL_PANEL, COL_BORDER, font_md, set_dsee_upsample_toggle, NULL);
     set_dsee_up_lbl = lv_label_create(du);
     lv_obj_set_width(set_dsee_up_lbl, 56);
     lv_obj_set_style_text_align(set_dsee_up_lbl, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_font(set_dsee_up_lbl, font_sm, 0);
     lv_obj_set_style_text_color(set_dsee_up_lbl, COL_MUTED, 0);
-    make_round_btn(du, "+", 32, COL_PANEL, COL_BORDER, font_md, set_dsee_upsample_delta, (void *)(intptr_t)1);
+    make_round_btn(du, "+", 32, COL_PANEL, COL_BORDER, font_md, set_dsee_upsample_toggle, NULL);
 
     lv_obj_t *lim = make_set_row(set_list, "边播限速", 54);
     make_round_btn(lim, "-", 32, COL_PANEL, COL_BORDER, font_md, set_dl_limit_delta, (void *)(intptr_t)(-1));

@@ -44,8 +44,8 @@ void player_save_breakpoint_now(void);
 void player_notify_dac_ready(void);
 void player_set_dsee_mode(int mode);
 int player_get_dsee_mode(void);
-void player_set_dsee_upsample(int upsample);
-int player_get_dsee_upsample(void);
+void player_set_dsee_upsample(bool enable);
+bool player_get_dsee_upsample(void);
 void player_get_snapshot(player_snapshot_t *out);
 
 #endif

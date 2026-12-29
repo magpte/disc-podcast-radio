@@ -45,7 +45,7 @@ static char g_pl_cur_title[160];
 static char g_pl_cur_feed[64];
 static atomic_int g_auto_sleep_sec = 60;
 static atomic_int g_dsee_mode = 0;
-static atomic_int g_dsee_upsample = 0;
+static atomic_bool g_dsee_upsample = false;
 static pthread_mutex_t g_bt_codec_lock = PTHREAD_MUTEX_INITIALIZER;
 static char g_bt_codec[16] = "sbc";
 
@@ -235,7 +235,7 @@ int backend_start(void)
         int dm = store_get_dsee_mode();
         atomic_store(&g_dsee_mode, dm);
         player_set_dsee_mode(dm);
-        int du = store_get_dsee_upsample();
+        bool du = store_get_dsee_upsample();
         atomic_store(&g_dsee_upsample, du);
         player_set_dsee_upsample(du);
         char codec[16];
@@ -759,15 +759,14 @@ void backend_request_set_dsee_mode(int mode)
     (void)store_set_dsee_mode(norm);
 }
 
-int backend_get_dsee_upsample(void)
+bool backend_get_dsee_upsample(void)
 {
     return atomic_load(&g_dsee_upsample);
 }
 
-void backend_request_set_dsee_upsample(int upsample)
+void backend_request_set_dsee_upsample(bool enable)
 {
-    int norm = dsee_stage_clamp_upsample(upsample);
-    atomic_store(&g_dsee_upsample, norm);
-    player_set_dsee_upsample(norm);
-    (void)store_set_dsee_upsample(norm);
+    atomic_store(&g_dsee_upsample, enable);
+    player_set_dsee_upsample(enable);
+    (void)store_set_dsee_upsample(enable);
 }

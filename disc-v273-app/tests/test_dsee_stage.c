@@ -185,12 +185,8 @@ static void test_bypass_matrix_and_bt_fallback(void)
     assert(dsee_stage_plan_rates(DSEE_MODE_HX_2X, "aac", 48000, false, false, &dec_r, &eff, &why) == 96000);
     assert(dec_r == 48000 && eff == DSEE_MODE_HX_2X);
 
-    /* Bluetooth downgrades 2x and 4x -> F76 same-rate */
+    /* Bluetooth downgrades 2x -> F76 same-rate */
     assert(dsee_stage_plan_rates(DSEE_MODE_HX_2X, "mp3", 44100, true, false, &dec_r, &eff, &why) == 44100);
-    assert(dec_r == 44100 && eff == DSEE_MODE_F76 && strcmp(why, "bt_no_upsample") == 0);
-    assert(dsee_stage_plan_rates(DSEE_MODE_HX_4X, "aac", 48000, false, false, &dec_r, &eff, &why) == 192000);
-    assert(dec_r == 48000 && eff == DSEE_MODE_HX_4X && strcmp(why, "ok_4x") == 0);
-    assert(dsee_stage_plan_rates(DSEE_MODE_HX_4X, "mp3", 44100, true, false, &dec_r, &eff, &why) == 44100);
     assert(dec_r == 44100 && eff == DSEE_MODE_F76 && strcmp(why, "bt_no_upsample") == 0);
 
     dsee_stage_t *st = dsee_stage_create();
@@ -213,26 +209,12 @@ static void test_bypass_matrix_and_bt_fallback(void)
     assert(dsee_stage_effective_mode(st) == DSEE_MODE_F76);
     assert(strcmp(why, "bt_no_upsample") == 0);
 
-    /* DAC fallback from 88.2k -> 44.1k wired, and 176.4k -> 88.2k / 44.1k wired */
+    /* DAC fallback from 88.2k -> 44.1k wired */
     dsee_stage_cfg_t dac_fb = {
         .user_mode = DSEE_MODE_HX_2X, .profile = DSEE_PROFILE_STANDARD, .codec = "mp3", .src_rate = 44100, .src_channels = 2,
         .bit_rate_bps = 128000, .dec_rate = 44100, .out_rate = 44100, .is_bluetooth = false,
     };
     assert(dsee_stage_configure(st, &dac_fb, &why));
-    assert(dsee_stage_effective_mode(st) == DSEE_MODE_F76);
-    assert(strcmp(why, "dac_fallback") == 0);
-
-    dsee_stage_cfg_t dac_fb_4x2x = dac_fb;
-    dac_fb_4x2x.user_mode = DSEE_MODE_HX_4X;
-    dac_fb_4x2x.out_rate = 88200;
-    assert(dsee_stage_configure(st, &dac_fb_4x2x, &why));
-    assert(dsee_stage_effective_mode(st) == DSEE_MODE_HX_2X);
-    assert(strcmp(why, "dac_fallback_2x") == 0);
-
-    dsee_stage_cfg_t dac_fb_4x1x = dac_fb;
-    dac_fb_4x1x.user_mode = DSEE_MODE_HX_4X;
-    dac_fb_4x1x.out_rate = 44100;
-    assert(dsee_stage_configure(st, &dac_fb_4x1x, &why));
     assert(dsee_stage_effective_mode(st) == DSEE_MODE_F76);
     assert(strcmp(why, "dac_fallback") == 0);
 
@@ -281,12 +263,11 @@ static void test_voice_profile_level_clamp(void)
     const char *why = NULL;
 
     /* 0. Helper mapping */
-    assert(dsee_stage_effective_user_mode(DSEE_PROFILE_OFF, DSEE_UPSAMPLE_2X) == DSEE_MODE_OFF);
-    assert(dsee_stage_effective_user_mode(DSEE_PROFILE_OFF, DSEE_UPSAMPLE_4X) == DSEE_MODE_OFF);
-    assert(dsee_stage_effective_user_mode(DSEE_PROFILE_VOICE, DSEE_UPSAMPLE_OFF) == DSEE_MODE_F76);
-    assert(dsee_stage_effective_user_mode(DSEE_PROFILE_VOICE, DSEE_UPSAMPLE_2X) == DSEE_MODE_HX_2X);
-    assert(dsee_stage_effective_user_mode(DSEE_PROFILE_STANDARD, DSEE_UPSAMPLE_2X) == DSEE_MODE_HX_2X);
-    assert(dsee_stage_effective_user_mode(DSEE_PROFILE_STRONG, DSEE_UPSAMPLE_4X) == DSEE_MODE_HX_4X);
+    assert(dsee_stage_effective_user_mode(DSEE_PROFILE_OFF, true) == DSEE_MODE_OFF);
+    assert(dsee_stage_effective_user_mode(DSEE_PROFILE_VOICE, false) == DSEE_MODE_F76);
+    assert(dsee_stage_effective_user_mode(DSEE_PROFILE_VOICE, true) == DSEE_MODE_HX_2X);
+    assert(dsee_stage_effective_user_mode(DSEE_PROFILE_STANDARD, true) == DSEE_MODE_HX_2X);
+    assert(dsee_stage_effective_user_mode(DSEE_PROFILE_STRONG, true) == DSEE_MODE_HX_2X);
 
     /* 1. AAC 64k 44.1k: standard -> lv=8, voice -> lv=11 */
     dsee_stage_cfg_t aac44_std = {
@@ -353,7 +334,7 @@ static void test_voice_profile_level_clamp(void)
     printf("PASS: voice profile level clamp (>=11), 2x combo, reset & no override leak\n");
 }
 
-static void test_strong_profile_and_4x_flush(void)
+static void test_strong_profile_level_8(void)
 {
     dsee_stage_t *st = dsee_stage_create();
     assert(st);
@@ -373,41 +354,35 @@ static void test_strong_profile_and_4x_flush(void)
     assert(dsee_stage_configure(st, &mp3_128_strong, &why));
     assert(dsee_stage_level(st) == DSEE_STAGE_STRONG_LEVEL);
 
-    /* MP3 320k 48k + 4x: std -> lv=12, strong -> lv=8 & HX_4X */
-    dsee_stage_cfg_t mp3_320_4x = {
-        .user_mode = DSEE_MODE_HX_4X, .profile = DSEE_PROFILE_STANDARD,
+    /* MP3 320k 48k + 2x: std -> lv=12, strong -> lv=8 & HX_2X */
+    dsee_stage_cfg_t mp3_320_2x = {
+        .user_mode = DSEE_MODE_HX_2X, .profile = DSEE_PROFILE_STANDARD,
         .codec = "mp3", .src_rate = 48000, .src_channels = 2,
-        .bit_rate_bps = 320000, .dec_rate = 48000, .out_rate = 192000,
+        .bit_rate_bps = 320000, .dec_rate = 48000, .out_rate = 96000,
     };
-    assert(dsee_stage_configure(st, &mp3_320_4x, &why));
+    assert(dsee_stage_configure(st, &mp3_320_2x, &why));
     assert(dsee_stage_level(st) == 12);
-    assert(dsee_stage_effective_mode(st) == DSEE_MODE_HX_4X);
+    assert(dsee_stage_effective_mode(st) == DSEE_MODE_HX_2X);
 
-    mp3_320_4x.profile = DSEE_PROFILE_STRONG;
-    assert(dsee_stage_configure(st, &mp3_320_4x, &why));
+    mp3_320_2x.profile = DSEE_PROFILE_STRONG;
+    assert(dsee_stage_configure(st, &mp3_320_2x, &why));
     assert(dsee_stage_level(st) == DSEE_STAGE_STRONG_LEVEL);
-    assert(dsee_stage_effective_mode(st) == DSEE_MODE_HX_4X);
+    assert(dsee_stage_effective_mode(st) == DSEE_MODE_HX_2X);
 
-    /* 4x flush (3 * 512 = 1536 frames) and reset determinism preserving lv=8 */
-    int32_t *in_pcm = malloc(512U * 2U * sizeof(int32_t));
-    int32_t *out1 = calloc(DSEE_STAGE_OUT_MAX_FRAMES * 2U, sizeof(int32_t));
-    int32_t *out2 = calloc(DSEE_STAGE_OUT_MAX_FRAMES * 2U, sizeof(int32_t));
-    assert(in_pcm && out1 && out2);
+    /* 2x flush (3 * 256 = 768 frames) and reset determinism preserving lv=8 */
+    int32_t in_pcm[512 * 2], out1[DSEE_STAGE_OUT_MAX_FRAMES * 2], out2[DSEE_STAGE_OUT_MAX_FRAMES * 2];
     gen_stereo(in_pcm, 512U, 2026u, 0);
     unsigned int g1 = 0, g2 = 0, gf = 0;
     assert(dsee_stage_process(st, in_pcm, 512U, out1, DSEE_STAGE_OUT_MAX_FRAMES, &g1) == 0);
-    assert(g1 == 2048U);
+    assert(g1 == 1024U);
     assert(dsee_stage_process(st, in_pcm, 17U, out2, DSEE_STAGE_OUT_MAX_FRAMES, &g2) == 0);
     assert(g2 == 0);
     assert(dsee_stage_flush(st, out2, DSEE_STAGE_OUT_MAX_FRAMES, &gf) == 0);
-    assert(gf == 3U * 512U);
+    assert(gf == 3U * 256U);
     dsee_stage_reset(st);
     assert(dsee_stage_level(st) == DSEE_STAGE_STRONG_LEVEL);
     assert(dsee_stage_process(st, in_pcm, 512U, out2, DSEE_STAGE_OUT_MAX_FRAMES, &g2) == 0);
     assert(g2 == g1 && memcmp(out1, out2, g1 * 2U * sizeof(int32_t)) == 0);
-    free(in_pcm);
-    free(out1);
-    free(out2);
 
     /* AAC 64k 44.1k stays lv=8 under strong */
     dsee_stage_cfg_t aac64_s = {
@@ -432,7 +407,7 @@ static void test_strong_profile_and_4x_flush(void)
     assert(dsee_stage_level(st) == 10);
 
     dsee_stage_destroy(st);
-    printf("PASS: strong profile (lv=8), 4x flush (1536 frames), reset & no override leak\n");
+    printf("PASS: strong profile (lv=8), 2x combo, flush (768 frames), reset & no override leak\n");
 }
 
 int main(void)
@@ -440,16 +415,14 @@ int main(void)
     test_chunked_vs_whole(DSEE_MODE_F76, 44100, 44100, 44100, "mp3", 128000);
     test_chunked_vs_whole(DSEE_MODE_HX_2X, 44100, 44100, 88200, "mp3", 128000);
     test_chunked_vs_whole(DSEE_MODE_HX_2X, 48000, 48000, 96000, "aac", 64000);
-    test_chunked_vs_whole(DSEE_MODE_HX_4X, 44100, 44100, 176400, "mp3", 128000);
-    test_chunked_vs_whole(DSEE_MODE_HX_4X, 48000, 48000, 192000, "aac", 64000);
-    printf("PASS: chunked vs whole 0-LSB (F76 + 2x 88.2k/96k + 4x 176.4k/192k)\n");
+    printf("PASS: chunked vs whole 0-LSB (F76 + 2x 88.2k/96k)\n");
 
     test_mono_bitrate_double();
     test_reset_determinism_and_flush();
     test_bypass_matrix_and_bt_fallback();
     test_force_bypass_ramp();
     test_voice_profile_level_clamp();
-    test_strong_profile_and_4x_flush();
+    test_strong_profile_level_8();
 
     printf("ALL dsee_stage tests PASSED!\n");
     return 0;
