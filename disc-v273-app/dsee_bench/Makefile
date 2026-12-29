@@ -1,0 +1,111 @@
+ifeq ($(OS),Windows_NT)
+$(error Build must run inside WSL/Linux)
+endif
+
+SDK_ROOT ?= $(HOME)/snowsky_disc_sdk
+THIRD_PARTY := $(SDK_ROOT)/third_party
+
+TOOLCHAIN := $(SDK_ROOT)/toolchain/bin/mips-linux-gnu-
+ifeq ($(wildcard $(TOOLCHAIN)gcc),)
+CROSS_COMPILE ?= mips-linux-gnu-
+else
+CROSS_COMPILE ?= $(TOOLCHAIN)
+endif
+CC := $(CROSS_COMPILE)gcc
+
+LVGL ?= $(THIRD_PARTY)/lvgl
+FREETYPE ?= $(THIRD_PARTY)/freetype
+LV_DRIVERS ?= $(THIRD_PARTY)/lv_drivers
+TINYALSA ?= $(THIRD_PARTY)/tinyalsa
+DISC_HW ?= $(SDK_ROOT)
+
+DSEE_DIR := ../dsee
+DSEE_INC := -I$(DSEE_DIR)/kern/include \
+            -I$(DSEE_DIR)/kern/common \
+            -I$(DSEE_DIR)/kern/common/ext80 \
+            -I$(DSEE_DIR)/kern/open/codebook \
+            -I$(DSEE_DIR)/kern/dsx \
+            -I$(DSEE_DIR)/kern/dsx/band \
+            -I$(DSEE_DIR)/kern/dsx/upsample \
+            -I$(DSEE_DIR)/config/include \
+            -I$(DSEE_DIR)/config/probe
+
+DSEE_SRCS := $(shell find $(DSEE_DIR)/kern $(DSEE_DIR)/config -name '*.c' | sort)
+DSEE_OBJS := $(patsubst $(DSEE_DIR)/%.c,build/dsee/%.o,$(DSEE_SRCS))
+
+CPPFLAGS += $(DSEE_INC)
+CPPFLAGS += -I$(LVGL)/include -I$(LVGL)/include/lvgl/src
+CPPFLAGS += -I$(FREETYPE)/include/freetype2
+CPPFLAGS += -I$(LV_DRIVERS) -I$(LV_DRIVERS)/display -I$(LV_DRIVERS)/indev
+CPPFLAGS += -I$(TINYALSA)/include/tinyalsa
+CPPFLAGS += -I$(DISC_HW)/include
+CPPFLAGS += -D_GNU_SOURCE -DLV_CONF_INCLUDE_SIMPLE -DLV_LVGL_H_INCLUDE_SIMPLE
+CPPFLAGS += -DMAKE_SCREEN_RESOLUTION=2 -DMAKE_FBIO_WAITFORVSYNC -DLV_MAKE_BY_MIPS
+
+CFLAGS := -O2 -Wall -Wextra -Werror -fno-stack-protector -U_FORTIFY_SOURCE -pthread -MMD -MP
+DSEE_CFLAGS := -O2 -std=gnu11 -fno-strict-aliasing -ffp-contract=off -w -fno-stack-protector -U_FORTIFY_SOURCE
+LDLIBS += -pthread -lm -ldl
+
+DYNAMIC_LINKER ?= /lib/ld-linux-mipsn8.so.1
+LDFLAGS += -no-pie -Wl,--dynamic-linker=$(DYNAMIC_LINKER)
+
+TARGET := build/dsee_bench
+MIPS_CLI_TARGET := build/dsee_bench_mips_cli
+PACKAGE_DIR := build/tfcard/apps/dsee_bench
+OBJECTS := build/dsee_bench.o build/fbdev.o build/evdev.o $(DSEE_OBJS)
+
+DISC_HW_LIB := $(DISC_HW)/lib/libdisc_hw.so.1
+TINYALSA_LIB := $(TINYALSA)/lib/libtinyalsa.so
+LIBS := $(LVGL)/lib/liblvgl.a $(FREETYPE)/lib/libfreetype.a $(DISC_HW_LIB) $(TINYALSA_LIB)
+
+HOST_CC ?= gcc
+HOST_TARGET := build/dsee_bench_host
+HOST_SAN_TARGET := build/dsee_bench_host_san
+HOST_COMMON := -D_GNU_SOURCE -DDSEE_BENCH_HOST $(DSEE_INC) -std=gnu11 -ffp-contract=off -fno-strict-aliasing
+
+.PHONY: all package mips-cli host host-san clean
+
+all: $(TARGET)
+
+mips-cli: $(DSEE_OBJS) dsee_bench.c | build
+	$(CC) -D_GNU_SOURCE -DDSEE_BENCH_HOST $(DSEE_INC) -O2 -Wall -Wextra -Werror -fno-stack-protector -U_FORTIFY_SOURCE -c dsee_bench.c -o build/mips_cli_dsee_bench.o
+	$(CC) $(LDFLAGS) build/mips_cli_dsee_bench.o $(DSEE_OBJS) -lm -o $(MIPS_CLI_TARGET)
+
+package: $(TARGET) app.json icon.png
+	mkdir -p $(PACKAGE_DIR)
+	install -m 0755 $(TARGET) $(PACKAGE_DIR)/dsee_bench
+	install -m 0644 $(DISC_HW_LIB) $(PACKAGE_DIR)/libdisc_hw.so.1
+	install -m 0644 app.json $(PACKAGE_DIR)/app.json
+	install -m 0644 icon.png $(PACKAGE_DIR)/icon.png
+
+$(TARGET): $(OBJECTS) $(LIBS) Makefile
+	$(CC) $(LDFLAGS) -Wl,-rpath,'$$ORIGIN' $(OBJECTS) $(LIBS) $(LDLIBS) -o $@
+
+build/dsee_bench.o: dsee_bench.c | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
+
+build/dsee/%.o: $(DSEE_DIR)/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(DSEE_INC) -D_GNU_SOURCE $(DSEE_CFLAGS) -c $< -o $@
+
+build/fbdev.o: $(LV_DRIVERS)/display/fbdev.c | build
+	$(CC) $(CPPFLAGS) -O2 -Wall -fno-stack-protector -U_FORTIFY_SOURCE -pthread -c $< -o $@
+
+build/evdev.o: $(LV_DRIVERS)/indev/evdev.c | build
+	$(CC) $(CPPFLAGS) -O2 -Wall -fno-stack-protector -U_FORTIFY_SOURCE -pthread -c $< -o $@
+
+host: | build
+	$(HOST_CC) $(HOST_COMMON) -O2 -Wall -Wextra -Werror -c dsee_bench.c -o build/host_dsee_bench.o
+	$(HOST_CC) $(HOST_COMMON) -O2 -w $(DSEE_SRCS) build/host_dsee_bench.o -lm -o $(HOST_TARGET)
+
+host-san: | build
+	$(HOST_CC) $(HOST_COMMON) -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -Wall -Wextra -Werror -c dsee_bench.c -o build/host_san_dsee_bench.o
+	$(HOST_CC) $(HOST_COMMON) -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -w $(DSEE_SRCS) build/host_san_dsee_bench.o -lm -o $(HOST_SAN_TARGET)
+
+build:
+	mkdir -p $@
+
+clean:
+	rm -rf build
+
+-include $(wildcard build/*.d)

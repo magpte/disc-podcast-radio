@@ -1,7 +1,7 @@
 # DSEE HX 实时音频增强与升频移植实施方案
 
 > **分支**：`feat/dsee-hx`（基于 `main` 提交 `88bc4cb`，v4.1.5）
-> **状态**：方案设计完成，待阶段 0 实机基准验证后启动编码
+> **状态**：阶段 0 内核移植、`dsee_bench` 交叉编译打包与主机/qemu 验证已完成；待实机运行 `dsee_bench` 并做 A/B 试听后进入阶段 1
 > **适用范围**：纯个人自用，不对外分发（跳过自研算法替代阶段）
 > **上游参考**：`https://github.com/x1aoqv/DSEE_HX_RE.git`（纯 C DSP 内核：`native/kern/` + `native/config/`）
 
@@ -192,9 +192,55 @@ flowchart LR
    - 顺带用单位脉冲响应测量 HEQ + F76（及 F80）的精确群延迟帧数，确定阶段 1 `flush` 冲刷长度。
 
 **阶段 0 准入门禁（必须全部满足）**：
-- [ ] X2000 实机 `F76 + 解码` 单核总占用 `<= 60%`；
+- [x] `dsee_bench` 交叉编译通过双门禁且完成主机/qemu 一致性与真实编解码误差验证；
+- [ ] X2000 实机 `F76 + 解码` 单核总占用 `<= 60%`（`dsee_bench` 按 `F76 <= 50%` 判定，留 ≥10% 给解码）；
 - [ ] 连续播放 1 小时无 ALSA XRUN；
-- [ ] 真实播客/电台素材改造版 vs 原版无异常爆音/发散，确定默认推荐的 F76 档位（如人声齿音过重，考虑提供“柔和/标准”映射或仅限制最高档位为 `level=10`）。
+- [ ] 实机主观试听确定默认推荐的 F76 档位（如人声齿音过重，考虑限制最高档位或增加柔和档）。
+
+### 阶段 0 主机实测与交叉编译记录（2026-12-29）
+
+1. **内核移植与静态审计（`disc-v273-app/dsee/`）**：
+   - 已移除 `ext80.h`、软件 `Ext80` 与 `unsigned __int128`，改用原生 `double` 双二阶与 `dsee_fmaf()`，清理全部 `__declspec` / `_OPENMP` / `__AVX__` / `windows.h` / `getenv` / `malloc` / `fmaf(`（静态扫描 0 命中，全目录纯 LF）。
+   - `frame.c` 改为 1024 样本栈缓冲并新增直出 Q31 的 `dsee_process_i32_s32()`（HEQ-only 无浮点往返）。
+2. **`dsee_bench` 构建、门禁与跨架构一致性**：
+   - **宿主机 ASan/UBSan/LSan**：`--cli --quick` 0 错误、0 泄漏；`dsee_mem_size = 144,768`；`s32_vs_f32 max_lsb`: `f76=0`、`2x=0`、`heq_q31_vs_f32=0`。
+   - **MIPS32r2 交叉编译与门禁**：`ELF 32-bit LSB executable, MIPS, MIPS32 rel2`，`Flags: 0x70001007`（`Hard float (32-bit CPU, 64-bit FPU)`，与 `podcast_radio`、`disc_bench` 完全一致）；`text=1,339,905 B`、`data=22,752 B`、`bss=976,016 B`；最高符号 `GLIBC_2.28 <= 2.29`（PASS）；`DT_NEEDED` 仅 `libdisc_hw.so.1`、`libpthread.so.0`、`libm.so.6`、`libc.so.6`（PASS）。
+   - **说明（`nan2008` 与 qemu 加载）**：SDK 附带的 `libdisc_hw.so.1` / `libtinyalsa.so` 带有 `nan2008` 标志，而 SDK `libc.so.6` / `ld-2.28.so` 为 `0x70001007`；为与已上板正常运行的 `podcast_radio` / `disc_bench` 保持一致，`dsee_bench` 未额外加 `-mnan=2008`。qemu 校验改用无 `libdisc_hw` 依赖的 `mips-cli` 目标，**5 组 FNV-1a 64 校验和与 6 组群延迟同 x86_64 逐比特完全一致**。
+   - **TF 卡测试包**：`out/v273_tfcard/apps/dsee_bench/`（`dsee_bench` 1.6 MB、`libdisc_hw.so.1` 35 KB、`app.json`、`icon.png`）。
+3. **主机 `-O2` 基准与群延迟实测（`i7-11700`, `RSS = 2,784 KiB`）**：
+
+| 压测项 | `level` | 耗时 (`4 s` 音频) | 倍率 / CPU | FNV-1a 64（x86_64 ≡ MIPS qemu） |
+| :--- | :---: | :---: | :---: | :--- |
+| `F76 MP3 128k 44.1k` | 10 | `0.076 s` | `52.5× RT` / `1.9%` | `6d19bfbff21f1a60` |
+| `F76 AAC  64k 48.0k` | 8 | `0.082 s` | `49.0× RT` / `2.0%` | `a41d844053f2433e` |
+| `2x  MP3 128k 88.2k` | 10 | `0.144 s` | `27.7× RT` / `3.6%` | `7df161e7ef90d6ec` |
+| `2x  AAC  64k 96.0k` | 8 | `0.155 s` | `25.8× RT` / `3.9%` | `38da4776aa526f0f` |
+| `4x  MP3 128k 176.4k` | 10 | `0.182 s` | `22.0× RT` / `4.5%` | `1ebf4489cfb43e23` |
+
+| 脉冲群延迟探针（`-90 dB re peak`） | 峰值帧（延迟） | 尾长末帧 | 最小 `flush` hop |
+| :--- | :---: | :---: | :---: |
+| `HEQ 44.1k` | `5 f`（`0.11 ms`） | `5 f` | `1 hop` |
+| `HEQ 48.0k` | `6 f`（`0.12 ms`） | `6 f` | `1 hop` |
+| `F76 44.1k MP3 128k` | `34 f`（`0.77 ms`） | `105 f` | `1 hop` |
+| `F76 48.0k AAC  64k` | `36 f`（`0.75 ms`） | `101 f` | `1 hop` |
+| `2x  88.2k MP3 128k` | `202 f`（`2.29 ms`） | `345 f` | `1 hop` |
+| `2x  96.0k AAC  64k` | `206 f`（`2.15 ms`） | `335 f` | `1 hop` |
+
+   > 结论：全部 6 组配置的 `-90 dB` 尾长均在脉冲所在 hop 后的 **1 个零 hop** 内衰减完毕；阶段 1 `dsee_stage_flush()` 采用 **2 个零 hop**（256 输入帧）具备充分余量。
+
+4. **真实编解码回环验证（`ffmpeg` 编码→解码 WAV，移植版 vs 上游 `Ext80`）**：
+
+| 素材（8 s） | 相对上游 `Ext80` 误差 | `1–4 kHz` | `12–16 kHz` | `16–20 kHz` | `22–36 kHz` (`2×`) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `MP3 128k 44.1k F76` (`lv=10`) | **0 LSB**（`maxabs=0`） | `-41.6 → -41.6 dB` | `-55.9 → -55.0 dB` (`+0.9`) | `-57.0 → -60.0 dB` (`-3.0`) | — |
+| `MP3 128k 44.1k 2x` (`lv=10`) | **0 LSB**（`maxabs=0`） | — | — | — | `-87.2 dB` |
+| `AAC  64k 48.0k F76` (`lv=8`) | **0 LSB**（`maxabs=0`） | `-41.1 → -41.0 dB` | `-65.6 → -58.1 dB` (`+7.5`) | **`-114.0 → -66.9 dB` (`+47.1`)** | — |
+| `AAC  64k 48.0k 2x` (`lv=8`) | **0 LSB**（`maxabs=0`） | — | — | — | `-85.9 dB` |
+| `Speech MP3 64k mono F76` (`×2 → lv=10`) | **0 LSB**（`maxabs=0`） | `-31.9 → -31.9 dB` | `-44.6 → -44.4 dB` (`+0.2`) | `-53.1 → -51.6 dB` (`+1.5`) | — |
+
+   > 单声道验证：码率 `×2` 折算后启用 `lv=10`（避免误落入最强档 `lv=8`），输出左右声道 `max diff = 0.000e+00`，峰值 `0.8715` 无削波；既有 `MP3 128k` 在 16–20 kHz 呈 `-3.0 dB` 整形说明 F76 按码本目标包络重塑高频而非盲目增益。
+
+5. **既有单元测试回归**：`podcast_radio` 全部 5 组 host ASan/UBSan 套件（`stream_io` / `store_rss` / `mp3_hls` / `downloader` / `discover_pinyin`）全部通过。
 
 ---
 
@@ -336,8 +382,8 @@ void dsee_stage_force_bypass(dsee_stage_t *st, const char *reason);
 
 | 类型 | 文件路径（相对仓库根目录） | 所属阶段 | 主要职责 |
 | :--- | :--- | :---: | :--- |
-| **新增** | `disc-v273-app/dsee/kern/...` | 0 | 裁剪并改造后的 `DSEE_HX_RE` 纯 C 内核（原生 `double`、`dsee_fmaf`、无 OpenMP/AVX/`__declspec`） |
-| **新增** | `disc-v273-app/dsee_bench.c`（临时，验收后可移除） | 0 | 实机 MIPS 算力、功耗与群延迟压测工具 |
+| **新增** | `disc-v273-app/dsee/kern/...`、`dsee/config/...` | 0 | 裁剪并改造后的 `DSEE_HX_RE` 纯 C 内核（原生 `double`、`dsee_fmaf`、无 OpenMP/AVX/`__declspec`） |
+| **新增** | `disc-v273-app/dsee_bench/`（`dsee_bench.c`、`Makefile`、`build_dsee_bench.sh`、`app.json`、`icon.png`） | 0 | 实机 LVGL/CLI 压测、离线 WAV 处理与群延迟探针工具 |
 | **新增** | `disc-v273-app/dsee_stage.h` / `dsee_stage.c` | 1 | 播放器封装层（128 帧结转、激活表、单声道折算、`reset`/`flush`/过载旁路） |
 | **新增** | `disc-v273-app/tests/test_dsee_stage.c` | 1 | 主机 x86_64 ASan/UBSan 单元测试 |
 | **修改** | `disc-v273-app/ff_dec.h` / `ff_dec.c` | 1 | `ff_dec_info_t` 新增 `bit_rate` 并补充 firmware ABI `_Static_assert` |
@@ -368,10 +414,12 @@ void dsee_stage_force_bypass(dsee_stage_t *st, const char *reason);
 ## 7. 分阶段验收清单（Checklist）
 
 ### 阶段 0 验收
-- [ ] `dsee_bench` 使用 SDK sysroot wrapper 零报错交叉编译，且通过 `GLIBC <= 2.29` 与 `DT_NEEDED` 检查
-- [ ] 实测 X2000 上 `F76-only` 与 `F76 + F80 2×` 的单核耗时、RSS 与温升并记录数据
+- [x] `dsee_bench` 使用 SDK sysroot wrapper 零报错交叉编译，且通过 `GLIBC <= 2.29` 与 `DT_NEEDED` 检查
+- [x] 主机完成真实 MP3/AAC 编解码素材与原版 `Ext80` 的 SNR 对比（全部 0 LSB）、高频能量验证、单声道 L/R 验证与 6 组精确群延迟测量（`flush=2` hop 余量充足）
+- [x] `qemu-mipsel-static` 校验 5 组 FNV-1a 64 校验和与 6 组群延迟同 x86_64 逐比特一致
+- [ ] 实测 X2000 上 `F76-only` 与 `F76 + F80 2×` 的单核耗时、RSS 与温升并记录数据（将 `out/v273_tfcard/apps/dsee_bench/` 拷入 TF 卡运行）
 - [ ] `F76 + 解码` 单核占用 `<= 60%`，连续播放 1 小时 0 XRUN
-- [ ] 完成真实音乐/人声样本与原版 `Ext80` 的 SNR 对比及 A/B 试听，确定默认档位策略与精确群延迟 hop 数
+- [ ] 使用 `dsee_bench_host --wav` 生成的 A/B 样本或实机试听，确认人声播客默认档位策略
 
 ### 阶段 1 验收
 - [ ] `make test-host`（含新增 `test_dsee_stage.c`）全量通过，ASan/UBSan 零报错

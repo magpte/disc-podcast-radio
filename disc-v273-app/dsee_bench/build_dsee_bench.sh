@@ -1,0 +1,166 @@
+#!/bin/bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+APP_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+REPO_ROOT="$(cd "$APP_ROOT/.." && pwd)"
+WORKSPACE_ROOT="$(cd "$REPO_ROOT/.." && pwd)"
+OUT_TFCARD="$WORKSPACE_ROOT/out/v273_tfcard/apps/dsee_bench"
+SDK_ROOT="${SDK_ROOT:-$HOME/snowsky_disc_sdk}"
+WORK_DIR="$HOME/dsee_bench_build"
+
+if [ ! -d "$SDK_ROOT/toolchain" ]; then
+    echo "ERROR: SDK not found at $SDK_ROOT" >&2
+    exit 1
+fi
+
+echo "==> Syncing dsee/ and dsee_bench/ into WSL filesystem: $WORK_DIR"
+rm -rf "$WORK_DIR"
+mkdir -p "$WORK_DIR/dsee" "$WORK_DIR/dsee_bench"
+cp -r "$APP_ROOT/dsee/"* "$WORK_DIR/dsee/"
+cp -r "$APP_ROOT/dsee_bench/"* "$WORK_DIR/dsee_bench/"
+sed -i 's/\r$//' "$WORK_DIR/dsee_bench/Makefile" "$WORK_DIR/dsee_bench/build_dsee_bench.sh"
+
+echo "==> Validating app.json and icon.png"
+python3 -m json.tool "$WORK_DIR/dsee_bench/app.json" >/dev/null
+ICON_SIZE=$(stat -c%s "$WORK_DIR/dsee_bench/icon.png")
+if [ "$ICON_SIZE" -gt 262144 ]; then
+    echo "ERROR: icon.png exceeds 256 KiB ($ICON_SIZE bytes)" >&2
+    exit 1
+fi
+echo "app.json valid; icon.png = $ICON_SIZE bytes"
+
+echo "==> Building and running host ASan/UBSan quick suite"
+make -C "$WORK_DIR/dsee_bench" host-san
+"$WORK_DIR/dsee_bench/build/dsee_bench_host_san" --cli --quick | tee "$WORK_DIR/host_san_report.txt"
+
+echo "==> Building host -O2 CLI/WAV binary"
+make -C "$WORK_DIR/dsee_bench" host
+"$WORK_DIR/dsee_bench/build/dsee_bench_host" --cli --quick --out "$WORK_DIR/host_report.txt" >/dev/null
+cat "$WORK_DIR/host_report.txt"
+
+echo "==> Preparing SDK glibc 2.28 compiler wrapper"
+CC_OVERRIDE=()
+TOOLCHAIN="$SDK_ROOT/toolchain/bin/mips-linux-gnu-"
+if ! "${TOOLCHAIN}gcc" -x c -c -o /dev/null - <<<'int x;' 2>/dev/null; then
+    echo "NOTE: Using system mipsel-linux-gnu-gcc with strict SDK glibc 2.28 sysroot (-nostdinc/-nostdlib)."
+    SDK_TC="$SDK_ROOT/toolchain"
+    SDK_INC="$SDK_TC/usr/mipsel-linux-gnu/include"
+    SDK_LIB="$SDK_TC/usr/mipsel-linux-gnu/lib"
+    GCCD="$(dirname "$(/usr/bin/mipsel-linux-gnu-gcc -print-libgcc-file-name)")"
+    WRAP_DIR="$WORK_DIR/.cc_wrap"
+    mkdir -p "$WRAP_DIR"
+    cat > "$WRAP_DIR/mips-linux-gnu-gcc" <<EOF
+#!/bin/sh
+set -e
+SDK_INC="$SDK_INC"
+SDK_LIB="$SDK_LIB"
+GCCD="$GCCD"
+
+is_compile=0
+for arg in "\$@"; do
+    if [ "\$arg" = "-c" ]; then
+        is_compile=1
+        break
+    fi
+done
+
+if [ "\$is_compile" -eq 1 ]; then
+    exec /usr/bin/mipsel-linux-gnu-gcc \\
+        -EL -march=mips32r2 -mhard-float -mfp64 \\
+        -fno-stack-protector -U_FORTIFY_SOURCE \\
+        -nostdinc -isystem "\$GCCD/include" -isystem "\$SDK_INC" \\
+        "\$@"
+fi
+
+i=0
+count=\$#
+while [ "\$i" -lt "\$count" ]; do
+    a="\$1"
+    shift
+    i=\$((i + 1))
+    case "\$a" in
+        -pthread|-lm|-ldl) continue ;;
+    esac
+    set -- "\$@" "\$a"
+done
+
+exec /usr/bin/mipsel-linux-gnu-gcc \\
+    -EL -march=mips32r2 -mhard-float -mfp64 \\
+    -nostdlib \\
+    -Wl,-rpath-link,"\$SDK_LIB" \\
+    "\$SDK_LIB/crt1.o" "\$SDK_LIB/crti.o" "\$GCCD/crtbegin.o" \\
+    "\$@" \\
+    -Wl,--as-needed -Wl,--start-group \\
+    "\$SDK_LIB/libpthread.so.0" \\
+    "\$SDK_LIB/libm.so.6" \\
+    "\$SDK_LIB/libdl.so.2" \\
+    "\$SDK_LIB/libc.so.6" \\
+    "\$SDK_LIB/libc_nonshared.a" \\
+    -L"\$GCCD" -lgcc "\$SDK_LIB/libgcc_s.so.1" \\
+    -Wl,--end-group \\
+    "\$GCCD/crtend.o" "\$SDK_LIB/crtn.o"
+EOF
+    chmod +x "$WRAP_DIR/mips-linux-gnu-gcc"
+    ln -sf /usr/bin/mipsel-linux-gnu-readelf "$WRAP_DIR/mips-linux-gnu-readelf"
+    TOOLCHAIN="$WRAP_DIR/mips-linux-gnu-"
+    CC_OVERRIDE=(CROSS_COMPILE="$TOOLCHAIN")
+fi
+
+echo "==> Cross-compiling MIPS dsee_bench package"
+make -C "$WORK_DIR/dsee_bench" SDK_ROOT="$SDK_ROOT" "${CC_OVERRIDE[@]}" package
+
+ELF="$WORK_DIR/dsee_bench/build/dsee_bench"
+echo "==> Verifying ELF binary & section sizes"
+file "$ELF"
+mipsel-linux-gnu-size "$ELF" || size "$ELF" || true
+"${TOOLCHAIN}readelf" -h "$ELF" | grep Flags
+"${TOOLCHAIN}readelf" -l "$ELF" | grep -E 'INTERP' -A1
+
+echo "--- GLIBC versions ---"
+"${TOOLCHAIN}readelf" -V "$ELF" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu
+BAD_GLIBC=$("${TOOLCHAIN}readelf" -V "$ELF" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | awk -F_ '{split($2,a,"."); if (a[1] > 2 || (a[1] == 2 && a[2] > 29)) print $0}' | sort -u)
+if [ -n "$BAD_GLIBC" ]; then
+    echo "FATAL: Unsupported GLIBC version required: $BAD_GLIBC (firmware is GLIBC 2.29)" >&2
+    exit 1
+fi
+echo "GLIBC Gate PASS (strictly <= 2.29)!"
+
+echo "--- NEEDED & RPATH ---"
+"${TOOLCHAIN}readelf" -d "$ELF" | grep -E 'NEEDED|RPATH|RUNPATH'
+BAD_NEEDED=$("${TOOLCHAIN}readelf" -d "$ELF" | grep '(NEEDED)' | sed -n 's/.*\[\(.*\)\].*/\1/p' | grep -vxE 'libdisc_hw\.so\.1|libtinyalsa\.so\.1|libpthread\.so\.0|libm\.so\.6|libdl\.so\.2|libc\.so\.6' || true)
+if [ -n "$BAD_NEEDED" ]; then
+    echo "FATAL: Unsupported DT_NEEDED library: $BAD_NEEDED" >&2
+    exit 1
+fi
+echo "DT_NEEDED Gate PASS!"
+
+echo "==> Smoke-running MIPS CLI binary under qemu-mipsel-static (--cli --quick)"
+make -C "$WORK_DIR/dsee_bench" SDK_ROOT="$SDK_ROOT" "${CC_OVERRIDE[@]}" mips-cli
+MIPS_CLI="$WORK_DIR/dsee_bench/build/dsee_bench_mips_cli"
+QEMU_SYSROOT="$SDK_ROOT/toolchain/usr/mipsel-linux-gnu"
+QEMU_LD="$QEMU_SYSROOT/lib/ld-2.28.so"
+if [ ! -e "$QEMU_LD" ]; then
+    QEMU_LD="$QEMU_SYSROOT/lib/ld.so.1"
+fi
+qemu-mipsel-static "$QEMU_LD" --library-path "$QEMU_SYSROOT/lib" \
+    "$MIPS_CLI" --cli --quick --out "$WORK_DIR/mips_report.txt" >/dev/null || true
+if [ -s "$WORK_DIR/mips_report.txt" ]; then
+    cat "$WORK_DIR/mips_report.txt"
+    echo "--- Checksum & Delay comparison (host vs MIPS qemu) ---"
+    grep -oE "CHK : .*|chk=[0-9a-f]+|peak=.*" "$WORK_DIR/host_report.txt" > "$WORK_DIR/cmp_host.txt"
+    grep -oE "CHK : .*|chk=[0-9a-f]+|peak=.*" "$WORK_DIR/mips_report.txt" > "$WORK_DIR/cmp_mips.txt"
+    diff -u "$WORK_DIR/cmp_host.txt" "$WORK_DIR/cmp_mips.txt" && echo "MIPS vs x86_64 CHECKSUM & DELAY: IDENTICAL!"
+else
+    echo "WARN: qemu-mipsel-static did not produce mips_report.txt" >&2
+    exit 1
+fi
+
+echo "==> Copying package to $OUT_TFCARD"
+rm -rf "$OUT_TFCARD"
+mkdir -p "$OUT_TFCARD"
+cp -a "$WORK_DIR/dsee_bench/build/tfcard/apps/dsee_bench/"* "$OUT_TFCARD/"
+chmod 0755 "$OUT_TFCARD/dsee_bench" "$OUT_TFCARD/libdisc_hw.so.1"
+
+echo "==> Done: $OUT_TFCARD"
+ls -lh "$OUT_TFCARD"

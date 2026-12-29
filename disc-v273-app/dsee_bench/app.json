@@ -1,0 +1,9 @@
+{
+    "schema_version": 1,
+    "name": "DSEE Bench",
+    "icon": "icon.png",
+    "executable": "dsee_bench",
+    "audio_mode": "self",
+    "power_manage": "y",
+    "long_press_exit": "y"
+}
