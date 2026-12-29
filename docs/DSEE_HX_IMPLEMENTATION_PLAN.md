@@ -391,7 +391,7 @@ void dsee_stage_force_bypass(dsee_stage_t *st, const char *reason);
    - 输出缓冲容量确保 `>= 1280` 帧（覆盖 `512 × 2` + `128 × 2` 结转输出）。
    - `played_frames` 严格按 DSEE 升频后的输出帧数累加，`pace_warmup_target = out_rate / 2`、`pace_window_target = out_rate * 2` 及 `pos_ms = base_ms + played_frames * 1000 / out_rate` 自然对齐真实时长。
 4. **UI 与用户提示**：
-   - 在设置页中提供“DSEE 增强”三档切换（`关` / `标准` / `升频2x`），由于 `ui.c` 未引入 `×` 字形故使用 ASCII `x`；正在播放页角标在激活时显示 `播客 · DSEE`、`蓝牙 · DSEE`、`循环 · DSEE`、`播客 · 88.2k`、`播客 · 96k` 等状态。
+   - 方案 B（已于 2026-12-29 实机 1 小时听感反馈后落地）：设置页拆分为两行独立开关——「DSEE 增强」（`关` / `人声` / `标准`，其中 `人声` 将自动码本档位下限钳位至 `lv >= 11` 以压制中文人声齿音，支持与升频自由组合）与「DSEE 升频」（`关` / `2x`，仅有线生效、蓝牙自动回落）；由于 `ui.c` 未引入 `×` 字形故使用 ASCII `x`。正在播放页角标在激活时显示 `播客 · DSEE`、`蓝牙 · DSEE`、`循环 · DSEE`、`播客 · 88.2k`、`播客 · 96k` 等状态。
 
 ### 阶段 1 + 阶段 2 集成与验证记录（2026-12-29）
 
@@ -408,6 +408,24 @@ void dsee_stage_force_bypass(dsee_stage_t *st, const char *reason);
    - ELF 段尺寸：`text=1,870,415 B`、`data=47,192 B`、`bss=1,211,376 B`、`dec=3,128,983 B`；`Flags: 0x70001007, noreorder, pic, cpic, o32, mips32r2`。
    - `GLIBC` 最高符号：`GLIBC_2.28`（严格 `<= 2.29`，**PASS**）。
    - `DT_NEEDED` 白名单：`libdisc_hw.so.1`、`libtinyalsa.so.1`、`libpthread.so.0`、`libm.so.6`、`libdl.so.2`、`libc.so.6`（**PASS**）。
+
+### 1 小时实机日志反馈、方案 B 与 `xrun_guard` 修复（2026-12-29）
+
+1. **1 小时实机日志分析（`x:\apps\podcast_radio\data\native-player.log`，12:33–13:34）**：
+   - **蓝牙 F76（`44.1 kHz`）**：`MP3 128k (lv=10)` 与 `AAC 64k (lv=8)` 每 30 s `dsp=4.3–4.6 s`（单核 `~15%`），`0 XRUN`。
+   - **有线热切换**：12:40:05 蓝牙断连后无缝回落有线 `44.1 kHz (lv=8)`，`0 XRUN`。
+   - **有线 `2x`（`88.2 / 96 kHz`）**：`MP3 128k 88.2k (lv=10)` `dsp=10.6–10.8 s`（`~35.5%`）、连续播放 21+ 分钟 `0 XRUN`；`AAC 48k 81k 96k (lv=10)` `dsp=11.6–11.8 s`（`~39%`），`0 XRUN`；RSS 稳在 `20–33 MB`（常见 `22–23 MB`）。
+   - **无明显发热原因**：单核满载 `dsee_bench` 电流仅 `+48 mA`、温升 `0.0 °C`；播放器下 `2x` 每 30 s 仍有 `17–19 s` 阻塞等待 DAC 缓冲，故机身无明显发热属正常现象。
+   - **发现的问题**：
+     1. 听感：60–64 kbps AAC 播客/电台命中 `lv=8` 导致中文人声齿音加重；同时 `2x` 声底偏厚重受到偏好。
+     2. 误降级：`Lofi247` 网络卡顿（`Slow decode read=1551ms`）时 `dsp` 仅 `~707–713 ms / 2.4–3.0 s`，但旧 `xrun_guard` 见 `xruns > 0` 即误降级 `2x -> f76 -> off`（且 `demux_time_us` 包含阻塞网络等待 `av_read_frame()`）。
+2. **方案 B 改造与修复**：
+   - `dsee_stage.{h,c}`：新增 `DSEE_STAGE_VOICE_MIN_LEVEL = 11`、`dsee_profile_t`（`OFF / VOICE / STANDARD`）及 `dsee_stage_effective_user_mode()`；先按自动码本探测 `dsee_open_source()`，仅当 `f76 != 0 && profile == VOICE && lv < 11` 时以 `level_override=11` 重开并立刻恢复全局 `0`，同时在 `dsee_stage_reset()` 中保留 `st->level_override` 防止 Seek 回退。
+   - `store.{h,c}` / `backend.{h,c}` / `player.{h,c}` / `ui.c`：保留 `dsee_mode` KV 存 `dsee_profile_t`（`0=关 / 1=人声 / 2=标准`），新增 `dsee_upsample` KV（`"0"/"1"`）；设置页拆为「DSEE 增强」与「DSEE 升频」两行，支持自由组合 `人声 + 2x`。
+   - `player.c` `xrun_guard` 修复：`pure_cpu_ms` 排除 `demux_time_us`，仅保留 `win_dsp_ms + (ddc + dsw)/1000`；仅在连续 2 窗口 `pure_cpu_ms > 75% * nominal_ms` 或 `xruns > 0 && pure_cpu_ms > 55% * nominal_ms && win_max_dec_ms < 250ms` 时触发降级，非 CPU 导致的 XRUN 记录 `DSEE kept active across non-CPU XRUN` 并保持激活。
+3. **验证与产物**：
+   - 宿主机 ASan/UBSan：`6/6` 套件全部 PASS（新增 `test_voice_profile_level_clamp` 覆盖 `AAC 64k` `8->11`、`AAC 48k + 2x` 组合、`reset` 保持 `lv=11` 且逐字节一致、`MP3 320k` 保持 `lv=13`、`22.05k 32k` 仍旁路、`g_level_override` 无泄漏；`test_store_rss` 覆盖 `dsee_upsample` 持久化）。
+   - MIPS32r2 构建：`out/v273_tfcard/apps/podcast_radio/podcast_radio` = **`2,208,288 B`**（较上一提交 `+928 B`），`text=1,873,190 B`、`data=47,224 B`、`bss=1,211,376 B`、`dec=3,131,790 B`；新增/修改文件 0 警告；`GLIBC_2.28 <= 2.29` PASS；`DT_NEEDED` PASS。
 
 ---
 
@@ -466,4 +484,4 @@ void dsee_stage_force_bypass(dsee_stage_t *st, const char *reason);
 - [ ] 有线 CS43131 DAC 成功切换至 `88.2 / 96 kHz`，进度条、断点续播时间轴与实际听感严格一致
 - [ ] 并发后台限速下载播放 1 小时连续 0 XRUN，记录 CPU 占用、温升与续航变化
 - [ ] 播放中有线 ↔ 蓝牙热切换自动完成 `2× ↔ 1×` 降级/恢复，无爆音、无倍速、无崩溃
-- [x] UI 已接入三档切换（`关` / `标准` / `升频2x`）与播放页角标（`88.2k` / `96k` / `DSEE`）；待实机确认显示效果与字形
+- [x] UI 已接入方案 B 两行独立开关（`DSEE 增强: 关 / 人声 / 标准` + `DSEE 升频: 关 / 2x`）与播放页角标（`88.2k` / `96k` / `DSEE`）；待实机复听 `人声` / `人声 + 2x` 齿音改善效果

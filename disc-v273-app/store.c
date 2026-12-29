@@ -761,6 +761,19 @@ bool store_set_dsee_mode(int mode)
     return store_kv_set("dsee_mode", buf);
 }
 
+bool store_get_dsee_upsample(void)
+{
+    char buf[16];
+    if (!store_kv_get("dsee_upsample", buf, sizeof(buf)) || !buf[0])
+        return false;
+    return strcmp(buf, "1") == 0;
+}
+
+bool store_set_dsee_upsample(bool enable)
+{
+    return store_kv_set("dsee_upsample", enable ? "1" : "0");
+}
+
 bool store_list_podcast_meta(store_podcast_meta_t **out_arr, unsigned int *out_count)
 {
     if (!out_arr || !out_count)

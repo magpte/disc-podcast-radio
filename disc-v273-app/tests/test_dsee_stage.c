@@ -41,6 +41,7 @@ static void test_chunked_vs_whole(dsee_mode_t mode, int src_rate, int dec_rate, 
 
     dsee_stage_cfg_t cfg = {
         .user_mode = mode,
+        .profile = DSEE_PROFILE_STANDARD,
         .codec = codec,
         .src_rate = src_rate,
         .src_channels = 2,
@@ -92,6 +93,7 @@ static void test_mono_bitrate_double(void)
     assert(st);
     dsee_stage_cfg_t cfg = {
         .user_mode = DSEE_MODE_F76,
+        .profile = DSEE_PROFILE_STANDARD,
         .codec = "mp3",
         .src_rate = 44100,
         .src_channels = 1,
@@ -122,6 +124,7 @@ static void test_reset_determinism_and_flush(void)
     assert(st);
     dsee_stage_cfg_t cfg = {
         .user_mode = DSEE_MODE_HX_2X,
+        .profile = DSEE_PROFILE_STANDARD,
         .codec = "aac",
         .src_rate = 48000,
         .src_channels = 2,
@@ -191,7 +194,7 @@ static void test_bypass_matrix_and_bt_fallback(void)
 
     /* 22050 Hz 32k MP3 -> codebook disables F76 */
     dsee_stage_cfg_t low22 = {
-        .user_mode = DSEE_MODE_F76, .codec = "mp3", .src_rate = 22050, .src_channels = 2,
+        .user_mode = DSEE_MODE_F76, .profile = DSEE_PROFILE_STANDARD, .codec = "mp3", .src_rate = 22050, .src_channels = 2,
         .bit_rate_bps = 32000, .dec_rate = 44100, .out_rate = 44100,
     };
     assert(!dsee_stage_configure(st, &low22, &why));
@@ -199,7 +202,7 @@ static void test_bypass_matrix_and_bt_fallback(void)
 
     /* Cross-family BT: 44.1k MP3 on 48k BT device must NOT upsample to 88.2k */
     dsee_stage_cfg_t xfam_bt = {
-        .user_mode = DSEE_MODE_HX_2X, .codec = "mp3", .src_rate = 44100, .src_channels = 2,
+        .user_mode = DSEE_MODE_HX_2X, .profile = DSEE_PROFILE_STANDARD, .codec = "mp3", .src_rate = 44100, .src_channels = 2,
         .bit_rate_bps = 128000, .dec_rate = 48000, .out_rate = 48000, .is_bluetooth = true,
     };
     assert(dsee_stage_configure(st, &xfam_bt, &why));
@@ -208,7 +211,7 @@ static void test_bypass_matrix_and_bt_fallback(void)
 
     /* DAC fallback from 88.2k -> 44.1k wired */
     dsee_stage_cfg_t dac_fb = {
-        .user_mode = DSEE_MODE_HX_2X, .codec = "mp3", .src_rate = 44100, .src_channels = 2,
+        .user_mode = DSEE_MODE_HX_2X, .profile = DSEE_PROFILE_STANDARD, .codec = "mp3", .src_rate = 44100, .src_channels = 2,
         .bit_rate_bps = 128000, .dec_rate = 44100, .out_rate = 44100, .is_bluetooth = false,
     };
     assert(dsee_stage_configure(st, &dac_fb, &why));
@@ -224,7 +227,7 @@ static void test_force_bypass_ramp(void)
     dsee_stage_t *st = dsee_stage_create();
     assert(st);
     dsee_stage_cfg_t cfg = {
-        .user_mode = DSEE_MODE_F76, .codec = "mp3", .src_rate = 44100, .src_channels = 2,
+        .user_mode = DSEE_MODE_F76, .profile = DSEE_PROFILE_STANDARD, .codec = "mp3", .src_rate = 44100, .src_channels = 2,
         .bit_rate_bps = 128000, .dec_rate = 44100, .out_rate = 44100,
     };
     assert(dsee_stage_configure(st, &cfg, NULL));
@@ -253,6 +256,83 @@ static void test_force_bypass_ramp(void)
     printf("PASS: force_bypass ramp & sticky reset\n");
 }
 
+static void test_voice_profile_level_clamp(void)
+{
+    dsee_stage_t *st = dsee_stage_create();
+    assert(st);
+    const char *why = NULL;
+
+    /* 0. Helper mapping */
+    assert(dsee_stage_effective_user_mode(DSEE_PROFILE_OFF, true) == DSEE_MODE_OFF);
+    assert(dsee_stage_effective_user_mode(DSEE_PROFILE_VOICE, false) == DSEE_MODE_F76);
+    assert(dsee_stage_effective_user_mode(DSEE_PROFILE_VOICE, true) == DSEE_MODE_HX_2X);
+    assert(dsee_stage_effective_user_mode(DSEE_PROFILE_STANDARD, true) == DSEE_MODE_HX_2X);
+
+    /* 1. AAC 64k 44.1k: standard -> lv=8, voice -> lv=11 */
+    dsee_stage_cfg_t aac44_std = {
+        .user_mode = DSEE_MODE_F76, .profile = DSEE_PROFILE_STANDARD,
+        .codec = "aac", .src_rate = 44100, .src_channels = 2,
+        .bit_rate_bps = 64000, .dec_rate = 44100, .out_rate = 44100,
+    };
+    assert(dsee_stage_configure(st, &aac44_std, &why));
+    assert(dsee_stage_level(st) == 8);
+
+    dsee_stage_cfg_t aac44_voice = aac44_std;
+    aac44_voice.profile = DSEE_PROFILE_VOICE;
+    assert(dsee_stage_configure(st, &aac44_voice, &why));
+    assert(dsee_stage_level(st) == DSEE_STAGE_VOICE_MIN_LEVEL);
+
+    /* 2. AAC 64k 48.0k + 2x: voice -> lv=11 AND eff_mode == 2x */
+    dsee_stage_cfg_t aac48_v2x = {
+        .user_mode = DSEE_MODE_HX_2X, .profile = DSEE_PROFILE_VOICE,
+        .codec = "aac", .src_rate = 48000, .src_channels = 2,
+        .bit_rate_bps = 64000, .dec_rate = 48000, .out_rate = 96000,
+    };
+    assert(dsee_stage_configure(st, &aac48_v2x, &why));
+    assert(dsee_stage_level(st) == DSEE_STAGE_VOICE_MIN_LEVEL);
+    assert(dsee_stage_effective_mode(st) == DSEE_MODE_HX_2X);
+
+    /* 3. reset() preserves voice level=11 and produces bit-identical output */
+    int32_t in_pcm[512 * 2], out1[DSEE_STAGE_OUT_MAX_FRAMES * 2], out2[DSEE_STAGE_OUT_MAX_FRAMES * 2];
+    gen_stereo(in_pcm, 512, 99u, 0);
+    unsigned int g1 = 0, g2 = 0;
+    assert(dsee_stage_process(st, in_pcm, 512, out1, DSEE_STAGE_OUT_MAX_FRAMES, &g1) == 0);
+    assert(g1 == 1024);
+    dsee_stage_reset(st);
+    assert(dsee_stage_level(st) == DSEE_STAGE_VOICE_MIN_LEVEL);
+    assert(dsee_stage_process(st, in_pcm, 512, out2, DSEE_STAGE_OUT_MAX_FRAMES, &g2) == 0);
+    assert(g2 == g1 && memcmp(out1, out2, g1 * 2U * sizeof(int32_t)) == 0);
+
+    /* 4. MP3 320k 44.1k: standard -> lv=13, voice stays lv=13 */
+    dsee_stage_cfg_t mp3_320 = {
+        .user_mode = DSEE_MODE_F76, .profile = DSEE_PROFILE_STANDARD,
+        .codec = "mp3", .src_rate = 44100, .src_channels = 2,
+        .bit_rate_bps = 320000, .dec_rate = 44100, .out_rate = 44100,
+    };
+    assert(dsee_stage_configure(st, &mp3_320, &why));
+    int std_lv = dsee_stage_level(st);
+    assert(std_lv == 13);
+    mp3_320.profile = DSEE_PROFILE_VOICE;
+    assert(dsee_stage_configure(st, &mp3_320, &why));
+    assert(dsee_stage_level(st) == 13);
+
+    /* 5. MP3 22.05k 32k with voice still bypasses (codebook_off) */
+    dsee_stage_cfg_t low22_v = {
+        .user_mode = DSEE_MODE_F76, .profile = DSEE_PROFILE_VOICE,
+        .codec = "mp3", .src_rate = 22050, .src_channels = 2,
+        .bit_rate_bps = 32000, .dec_rate = 44100, .out_rate = 44100,
+    };
+    assert(!dsee_stage_configure(st, &low22_v, &why));
+    assert(strcmp(why, "codebook_off") == 0);
+
+    /* 6. Next standard AAC 64k returns lv=8 (no leaked global override) */
+    assert(dsee_stage_configure(st, &aac44_std, &why));
+    assert(dsee_stage_level(st) == 8);
+
+    dsee_stage_destroy(st);
+    printf("PASS: voice profile level clamp (>=11), 2x combo, reset & no override leak\n");
+}
+
 int main(void)
 {
     test_chunked_vs_whole(DSEE_MODE_F76, 44100, 44100, 44100, "mp3", 128000);
@@ -264,6 +344,7 @@ int main(void)
     test_reset_determinism_and_flush();
     test_bypass_matrix_and_bt_fallback();
     test_force_bypass_ramp();
+    test_voice_profile_level_clamp();
 
     printf("ALL dsee_stage tests PASSED!\n");
     return 0;

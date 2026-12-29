@@ -90,6 +90,7 @@ static atomic_int seek_target_sec;
 static atomic_bool shutdown_flag;
 static atomic_bool worker_exited;
 static atomic_int dsee_req_mode;
+static atomic_bool dsee_req_upsample;
 static bool quick_exit_needed;
 
 static pthread_t worker_thread;
@@ -580,7 +581,8 @@ static bool ensure_audio_out(audio_out **out_ptr, unsigned int gen, unsigned int
 typedef struct {
     unsigned int dec_rate;
     unsigned int out_rate;
-    int applied_user_mode;
+    int applied_profile;
+    bool applied_upsample;
     bool dsee_active;
     dsee_mode_t eff_mode;
 } player_pipeline_t;
@@ -622,9 +624,11 @@ static bool player_sync_output_pipeline(audio_out **out_ptr, unsigned int gen,
                                         dsee_stage_t *dsee, int max_mode,
                                         player_pipeline_t *pipe)
 {
-    int req = dsee_stage_clamp_mode(atomic_load(&dsee_req_mode));
+    int req_prof = dsee_stage_clamp_profile(atomic_load(&dsee_req_mode));
+    bool req_up = atomic_load(&dsee_req_upsample);
+    dsee_mode_t req_mode = dsee_stage_effective_user_mode((dsee_profile_t)req_prof, req_up);
     int cap = dsee_stage_clamp_mode(max_mode);
-    int user_mode = (req < cap) ? req : cap;
+    int user_mode = ((int)req_mode < cap) ? (int)req_mode : cap;
     bool plan_bt = audio_out_bluetooth_active();
     const char *codec = (!use_legacy_so && finfo) ? finfo->codec : "";
     int src_rate = (!use_legacy_so && finfo) ? finfo->src_rate : 0;
@@ -672,6 +676,7 @@ static bool player_sync_output_pipeline(audio_out **out_ptr, unsigned int gen,
         dsee_stage_cfg_t cfg;
         memset(&cfg, 0, sizeof(cfg));
         cfg.user_mode = (dsee_mode_t)user_mode;
+        cfg.profile = (dsee_profile_t)req_prof;
         cfg.codec = codec;
         cfg.src_rate = src_rate;
         cfg.src_channels = src_ch;
@@ -695,15 +700,18 @@ static bool player_sync_output_pipeline(audio_out **out_ptr, unsigned int gen,
     if (pipe) {
         pipe->dec_rate = dec_rate;
         pipe->out_rate = out_rate;
-        pipe->applied_user_mode = req;
+        pipe->applied_profile = req_prof;
+        pipe->applied_upsample = req_up;
         pipe->dsee_active = active;
         pipe->eff_mode = eff;
     }
     publish_dsee_state(gen, active, eff, out_rate);
 
-    if (req != DSEE_MODE_OFF) {
-        app_logf("player", "DSEE cfg: req=%s eff=%s active=%d codec=%s src=%dHz/%dch/%dkbps dec=%uHz out=%uHz bt=%d lv=%d reason=%s",
-                 dsee_stage_mode_name((dsee_mode_t)req),
+    if (req_prof != DSEE_PROFILE_OFF) {
+        app_logf("player", "DSEE cfg: prof=%s up=%d req=%s eff=%s active=%d codec=%s src=%dHz/%dch/%dkbps dec=%uHz out=%uHz bt=%d lv=%d reason=%s",
+                 dsee_stage_profile_name((dsee_profile_t)req_prof),
+                 req_up ? 1 : 0,
+                 dsee_stage_mode_name(req_mode),
                  dsee_stage_mode_name(eff),
                  active ? 1 : 0,
                  codec[0] ? codec : "legacy",
@@ -1051,8 +1059,9 @@ static void run_play_job(play_job_t *job, audio_out **out_ptr,
                                   &win_dsp_ms, &win_max_dsp_ms, fdec, &pace_ff_prev);
             }
 
-            /* Live DSEE mode toggle */
-            if (dsee && atomic_load(&dsee_req_mode) != pipe.applied_user_mode) {
+            /* Live DSEE mode or upsample toggle */
+            if (dsee && (atomic_load(&dsee_req_mode) != pipe.applied_profile ||
+                         atomic_load(&dsee_req_upsample) != pipe.applied_upsample)) {
                 base_ms += (int64_t)((played_frames * 1000ULL) / out_rate);
                 played_frames = 0;
                 runtime_cap_mode = DSEE_MODE_HX_2X;
@@ -1470,32 +1479,33 @@ written_ok:
                         if (fdec) {
                             ff_dec_stats_t fcur;
                             ff_dec_get_stats(fdec, &fcur);
-                            uint64_t ddm = fcur.demux_time_us >= pace_ff_prev.demux_time_us
-                                               ? fcur.demux_time_us - pace_ff_prev.demux_time_us
-                                               : 0;
                             uint64_t ddc = fcur.decode_time_us >= pace_ff_prev.decode_time_us
                                                ? fcur.decode_time_us - pace_ff_prev.decode_time_us
                                                : 0;
                             uint64_t dsw = fcur.swr_time_us >= pace_ff_prev.swr_time_us
                                                ? fcur.swr_time_us - pace_ff_prev.swr_time_us
                                                : 0;
-                            pure_cpu_ms += (ddm + ddc + dsw) / 1000ULL;
+                            /* Exclude demux_time_us because av_read_frame() wraps blocking network IO. */
+                            pure_cpu_ms += (ddc + dsw) / 1000ULL;
                             pace_ff_prev = fcur;
                         }
-                        bool cpu_hot = pipe.dsee_active && (elapsed_ms > 0) &&
-                                       (pure_cpu_ms > (elapsed_ms * 3ULL) / 4ULL);
-                        if (cpu_hot)
-                            overload_windows++;
-                        else
-                            overload_windows = 0;
+                        uint64_t nominal_ms = (out_rate > 0)
+                                                  ? (((uint64_t)pace_window_frames * 1000ULL) / out_rate)
+                                                  : 0ULL;
+                        bool cpu_hot = pipe.dsee_active && (nominal_ms > 0) &&
+                                       (pure_cpu_ms > (nominal_ms * 3ULL) / 4ULL);
+                        bool cpu_busy = pipe.dsee_active && (nominal_ms > 0) &&
+                                        (pure_cpu_ms > (nominal_ms * 55ULL) / 100ULL);
+                        bool net_stalled = (win_max_dec_ms >= 250ULL);
+                        overload_windows = cpu_hot ? (overload_windows + 1U) : 0U;
 
                         if (dsee && pipe.dsee_active &&
-                            (overload_windows >= 2U || pst.xrun_recoveries > 0)) {
+                            (overload_windows >= 2U || (pst.xrun_recoveries > 0 && cpu_busy && !net_stalled))) {
                             const char *why = (pst.xrun_recoveries > 0) ? "xrun_guard" : "cpu_overload";
                             if (pipe.eff_mode == DSEE_MODE_HX_2X) {
                                 app_logf("player", "DSEE step down 2x->f76 (%s: cpu=%llums/%llums dsp=%llums xruns=%u)",
                                          why, (unsigned long long)pure_cpu_ms,
-                                         (unsigned long long)elapsed_ms,
+                                         (unsigned long long)nominal_ms,
                                          (unsigned long long)win_dsp_ms,
                                          pst.xrun_recoveries);
                                 runtime_cap_mode = DSEE_MODE_F76;
@@ -1516,7 +1526,7 @@ written_ok:
                             }
                             app_logf("player", "DSEE force bypass (%s: cpu=%llums/%llums dsp=%llums xruns=%u)",
                                      why, (unsigned long long)pure_cpu_ms,
-                                     (unsigned long long)elapsed_ms,
+                                     (unsigned long long)nominal_ms,
                                      (unsigned long long)win_dsp_ms,
                                      pst.xrun_recoveries);
                             dsee_stage_force_bypass(dsee, why);
@@ -1524,6 +1534,14 @@ written_ok:
                             pipe.dsee_active = false;
                             pipe.eff_mode = DSEE_MODE_OFF;
                             publish_dsee_state(job->gen, false, DSEE_MODE_OFF, out_rate);
+                        } else if (dsee && pipe.dsee_active && pst.xrun_recoveries > 0 &&
+                                   (!cpu_busy || net_stalled)) {
+                            app_logf("player", "DSEE kept active across non-CPU XRUN (cpu=%llums/%llums dsp=%llums max_dec=%llums xruns=%u)",
+                                     (unsigned long long)pure_cpu_ms,
+                                     (unsigned long long)nominal_ms,
+                                     (unsigned long long)win_dsp_ms,
+                                     (unsigned long long)win_max_dec_ms,
+                                     pst.xrun_recoveries);
                         }
 
                         pace_window_start_ms = now_ms;
@@ -1861,12 +1879,22 @@ void player_seek_relative(int delta_sec)
 
 void player_set_dsee_mode(int mode)
 {
-    atomic_store(&dsee_req_mode, dsee_stage_clamp_mode(mode));
+    atomic_store(&dsee_req_mode, dsee_stage_clamp_profile(mode));
 }
 
 int player_get_dsee_mode(void)
 {
     return atomic_load(&dsee_req_mode);
+}
+
+void player_set_dsee_upsample(bool enable)
+{
+    atomic_store(&dsee_req_upsample, enable);
+}
+
+bool player_get_dsee_upsample(void)
+{
+    return atomic_load(&dsee_req_upsample);
 }
 
 void player_get_snapshot(player_snapshot_t *out)

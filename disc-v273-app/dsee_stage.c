@@ -35,6 +35,7 @@ struct dsee_stage {
     bool forced_bypass;
     dsee_mode_t eff_mode;
     int level;
+    int level_override;
     int rs_out;
     unsigned int fade_pos;
     bool fade_active;
@@ -69,6 +70,31 @@ const char *dsee_stage_mode_name(dsee_mode_t mode)
     case DSEE_MODE_HX_2X: return "2x";
     default:              return "off";
     }
+}
+
+int dsee_stage_clamp_profile(int profile)
+{
+    if (profile == (int)DSEE_PROFILE_VOICE)
+        return (int)DSEE_PROFILE_VOICE;
+    if (profile == (int)DSEE_PROFILE_STANDARD)
+        return (int)DSEE_PROFILE_STANDARD;
+    return (int)DSEE_PROFILE_OFF;
+}
+
+const char *dsee_stage_profile_name(dsee_profile_t profile)
+{
+    switch (profile) {
+    case DSEE_PROFILE_VOICE:    return "voice";
+    case DSEE_PROFILE_STANDARD: return "std";
+    default:                    return "off";
+    }
+}
+
+dsee_mode_t dsee_stage_effective_user_mode(dsee_profile_t profile, bool upsample_2x)
+{
+    if (dsee_stage_clamp_profile((int)profile) == (int)DSEE_PROFILE_OFF)
+        return DSEE_MODE_OFF;
+    return upsample_2x ? DSEE_MODE_HX_2X : DSEE_MODE_F76;
 }
 
 bool dsee_stage_codec_supported(const char *codec)
@@ -209,11 +235,12 @@ bool dsee_stage_configure(dsee_stage_t *st, const dsee_stage_cfg_t *cfg,
     st->forced_bypass = false;
     st->eff_mode = DSEE_MODE_OFF;
     st->level = 16;
+    st->level_override = 0;
     st->rs_out = 0;
     reset_dsp_state(st);
     st->fade_active = false;
 
-    if (!cfg) {
+    if (!cfg || dsee_stage_clamp_profile((int)cfg->profile) == (int)DSEE_PROFILE_OFF) {
         set_reason(st->bypass_reason, sizeof(st->bypass_reason), "off", reason_out);
         return false;
     }
@@ -309,6 +336,35 @@ bool dsee_stage_configure(dsee_stage_t *st, const dsee_stage_cfg_t *cfg,
         return false;
     }
 
+    uint32_t lv = 16;
+    memcpy(&lv, st->mem + 64, 4);
+    int applied_override = 0;
+    if (cfg->profile == DSEE_PROFILE_VOICE && lv < (uint32_t)DSEE_STAGE_VOICE_MIN_LEVEL) {
+        dsee_set_heq_enabled(1);
+        dsee_set_f80_override(0);
+        dsee_set_level_override(DSEE_STAGE_VOICE_MIN_LEVEL);
+        memset(&dcfg, 0, sizeof(dcfg));
+        int rc = dsee_open_source(st->mem, st->mem_size, &src, &dcfg);
+        dsee_set_level_override(0);
+        if (rc != 0) {
+            set_reason(st->bypass_reason, sizeof(st->bypass_reason), "open_fail", reason_out);
+            return false;
+        }
+        if (dcfg.src != cfg->dec_rate || dcfg.dst != cfg->out_rate ||
+            dcfg.rs_in != (int)DSEE_STAGE_HOP_FRAMES || dcfg.rs_out <= 0 ||
+            (dcfg.rs_out != (int)DSEE_STAGE_HOP_FRAMES &&
+             dcfg.rs_out != (int)(DSEE_STAGE_HOP_FRAMES * 2U))) {
+            set_reason(st->bypass_reason, sizeof(st->bypass_reason), "cfg_mismatch", reason_out);
+            return false;
+        }
+        if (dcfg.f76 == 0) {
+            set_reason(st->bypass_reason, sizeof(st->bypass_reason), "codebook_off", reason_out);
+            return false;
+        }
+        memcpy(&lv, st->mem + 64, 4);
+        applied_override = DSEE_STAGE_VOICE_MIN_LEVEL;
+    }
+
     if (dsee_heq_delays(dcfg.src, st->delay) != 0) {
         set_reason(st->bypass_reason, sizeof(st->bypass_reason), "heq_fail", reason_out);
         return false;
@@ -323,9 +379,8 @@ bool dsee_stage_configure(dsee_stage_t *st, const dsee_stage_cfg_t *cfg,
     st->dcfg = dcfg;
     st->gain = (double)gf;
     st->rs_out = dcfg.rs_out;
-    uint32_t lv = 16;
-    memcpy(&lv, st->mem + 64, 4);
     st->level = (int)lv;
+    st->level_override = applied_override;
     st->eff_mode = (dcfg.f80 != 0 && dcfg.rs_out == (int)(DSEE_STAGE_HOP_FRAMES * 2U))
                        ? DSEE_MODE_HX_2X
                        : DSEE_MODE_F76;
@@ -447,10 +502,12 @@ void dsee_stage_reset(dsee_stage_t *st)
 
     dsee_set_heq_enabled(1);
     dsee_set_f80_override(0);
-    dsee_set_level_override(0);
+    dsee_set_level_override(st->level_override);
     DseeCfg dcfg;
     memset(&dcfg, 0, sizeof(dcfg));
-    if (dsee_open_source(st->mem, st->mem_size, &st->source, &dcfg) != 0) {
+    int rc = dsee_open_source(st->mem, st->mem_size, &st->source, &dcfg);
+    dsee_set_level_override(0);
+    if (rc != 0) {
         st->active = false;
         st->eff_mode = DSEE_MODE_OFF;
         set_reason(st->bypass_reason, sizeof(st->bypass_reason), "reset_fail", NULL);

@@ -222,6 +222,7 @@ static lv_obj_t *set_bri_lbl;
 static lv_obj_t *set_sleep_lbl;
 static lv_obj_t *set_bt_codec_lbl;
 static lv_obj_t *set_dsee_lbl;
+static lv_obj_t *set_dsee_up_lbl;
 static lv_obj_t *set_dl_limit_lbl;
 static unsigned int cur_brightness = 60;
 static const int auto_sleep_presets[] = {30, 60, 0};
@@ -2066,6 +2067,13 @@ static void set_dsee_delta(lv_event_t *e)
     update_settings_labels();
 }
 
+static void set_dsee_upsample_toggle(lv_event_t *e)
+{
+    (void)e;
+    backend_request_set_dsee_upsample(!backend_get_dsee_upsample());
+    update_settings_labels();
+}
+
 static void format_dl_limit(int kbps, char *buf, size_t sz)
 {
     if (!buf || sz == 0)
@@ -2154,12 +2162,19 @@ static void update_settings_labels(void)
     }
     if (set_dsee_lbl) {
         int dm = backend_get_dsee_mode();
-        const char *dtxt = (dm == DSEE_MODE_HX_2X) ? "升频2x"
-                         : ((dm == DSEE_MODE_F76) ? "标准" : "关");
-        lv_color_t dcol = (dm == DSEE_MODE_HX_2X) ? COL_ACCENT
-                        : ((dm == DSEE_MODE_F76) ? COL_GREEN : COL_MUTED);
+        const char *dtxt = (dm == DSEE_PROFILE_STANDARD) ? "标准"
+                         : ((dm == DSEE_PROFILE_VOICE) ? "人声" : "关");
+        lv_color_t dcol = (dm == DSEE_PROFILE_STANDARD) ? COL_ACCENT
+                        : ((dm == DSEE_PROFILE_VOICE) ? COL_GREEN : COL_MUTED);
         set_label_if_changed(set_dsee_lbl, dtxt);
         lv_obj_set_style_text_color(set_dsee_lbl, dcol, 0);
+    }
+    if (set_dsee_up_lbl) {
+        int dm = backend_get_dsee_mode();
+        bool up = backend_get_dsee_upsample();
+        set_label_if_changed(set_dsee_up_lbl, up ? "2x" : "关");
+        lv_obj_set_style_text_color(set_dsee_up_lbl,
+                                    (up && dm != DSEE_PROFILE_OFF) ? COL_ACCENT : COL_MUTED, 0);
     }
     if (set_dl_limit_lbl) {
         char lbuf[16];
@@ -3904,6 +3919,15 @@ static void build_settings(void)
     lv_obj_set_style_text_font(set_dsee_lbl, font_sm, 0);
     lv_obj_set_style_text_color(set_dsee_lbl, COL_MUTED, 0);
     make_round_btn(ds, "+", 32, COL_PANEL, COL_BORDER, font_md, set_dsee_delta, (void *)(intptr_t)1);
+
+    lv_obj_t *du = make_set_row(set_list, "DSEE 升频", 54);
+    make_round_btn(du, "-", 32, COL_PANEL, COL_BORDER, font_md, set_dsee_upsample_toggle, NULL);
+    set_dsee_up_lbl = lv_label_create(du);
+    lv_obj_set_width(set_dsee_up_lbl, 56);
+    lv_obj_set_style_text_align(set_dsee_up_lbl, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_font(set_dsee_up_lbl, font_sm, 0);
+    lv_obj_set_style_text_color(set_dsee_up_lbl, COL_MUTED, 0);
+    make_round_btn(du, "+", 32, COL_PANEL, COL_BORDER, font_md, set_dsee_upsample_toggle, NULL);
 
     lv_obj_t *lim = make_set_row(set_list, "边播限速", 54);
     make_round_btn(lim, "-", 32, COL_PANEL, COL_BORDER, font_md, set_dl_limit_delta, (void *)(intptr_t)(-1));
