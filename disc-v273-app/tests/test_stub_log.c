@@ -51,3 +51,12 @@ void backend_free_offline_list(offline_list_t *list)
     list->items = NULL;
     list->count = 0;
 }
+
+void backend_free_playlist_list(playlist_list_t *list)
+{
+    if (!list)
+        return;
+    free(list->items);
+    list->items = NULL;
+    list->count = 0;
+}

@@ -83,6 +83,22 @@ void status_bar_create(void)
     status_bar_update();
 }
 
+void status_bar_force_refresh(void)
+{
+    initialized = false;
+    status_bar_update();
+}
+
+void status_bar_set_visible(bool visible)
+{
+    if (!bar_pill)
+        return;
+    if (visible)
+        lv_obj_clear_flag(bar_pill, LV_OBJ_FLAG_HIDDEN);
+    else
+        lv_obj_add_flag(bar_pill, LV_OBJ_FLAG_HIDDEN);
+}
+
 void status_bar_update(void)
 {
     if (!bar_pill)

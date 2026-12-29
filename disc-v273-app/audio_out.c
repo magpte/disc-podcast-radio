@@ -215,9 +215,9 @@ static void *open_bluetooth(const char *address, unsigned int preferred_rate,
             if (result == 0) {
                 if (actual_rate_out)
                     *actual_rate_out = chosen_rate;
-                app_logf("audio_out", "Output: Bluetooth %s (nonblock, rate=%uHz, hw=%u..%uHz, src=%uHz, %s)",
-                         address, chosen_rate, rmin, rmax, preferred_rate,
-                         native_pass ? "passthrough" : "resample");
+                (void)rmin;
+                (void)rmax;
+                (void)native_pass;
                 return pcm;
             }
             app_logf("audio_out", "Configure BT PCM %u Hz: %s", chosen_rate, strerror(-result));
@@ -236,6 +236,7 @@ static void *open_bluetooth(const char *address, unsigned int preferred_rate,
 
 static struct pcm *open_local_impl(unsigned int rate, bool log_open)
 {
+    (void)log_open;
     struct pcm_config config = {
         .channels = CHANNELS,
         .rate = rate,
@@ -249,8 +250,6 @@ static struct pcm *open_local_impl(unsigned int rate, bool log_open)
         int pfd = pcm_get_file_descriptor(pcm);
         if (pfd >= 0)
             (void)fcntl(pfd, F_SETFD, FD_CLOEXEC);
-        if (log_open)
-            app_logf("audio_out", "Output: hw:%u,%u (%u Hz)", local_card, local_device, rate);
         return pcm;
     }
     app_logf("audio_out", "Open hw:%u,%u failed: %s", local_card, local_device,
@@ -481,9 +480,7 @@ void audio_out_set_bluetooth(const char *address)
     }
     snprintf(route_address, sizeof(route_address), "%s", address);
     ++route_version;
-    unsigned int ver = route_version;
     pthread_mutex_unlock(&route_lock);
-    app_logf("audio_out", "Route -> %s (v=%u)", address[0] ? address : "local", ver);
 }
 
 bool audio_out_bluetooth_active(void)
@@ -536,6 +533,11 @@ audio_out *audio_out_open_ex(unsigned int preferred_rate, audio_out_abort_fn abo
         }
     }
 
+    pthread_mutex_lock(&route_lock);
+    if (route_address[0] == '\0')
+        out->version = route_version;
+    pthread_mutex_unlock(&route_lock);
+
     unsigned int wired_rate = audio_out_supported_wired_rate(preferred_rate);
     (void)app_dac_set_power(true);
     if (app_dac_set_rate(wired_rate) != 0 && wired_rate != APP_AUDIO_RATE) {
@@ -574,6 +576,16 @@ unsigned int audio_out_get_rate(const audio_out *out)
 unsigned int audio_out_get_version(const audio_out *out)
 {
     return out ? out->version : 0;
+}
+
+void audio_out_sync_version(audio_out *out)
+{
+    if (!out)
+        return;
+    pthread_mutex_lock(&route_lock);
+    if (!out->bluetooth && route_address[0] == '\0')
+        out->version = route_version;
+    pthread_mutex_unlock(&route_lock);
 }
 
 int audio_out_write_ex(audio_out *out, const int32_t *frames, unsigned int count,

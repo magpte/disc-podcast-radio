@@ -74,7 +74,6 @@ const dyn_curl_api_t *dyn_curl_get(void)
     g_curl.loaded = true;
     g_curl_state = 1;
     pthread_mutex_unlock(&g_dyn_lock);
-    app_logf("dyn_libs", "Loaded libcurl.so.4");
     return &g_curl;
 }
 
@@ -133,7 +132,6 @@ const dyn_ssl_api_t *dyn_ssl_get(void)
     g_ssl.loaded = true;
     g_ssl_state = 1;
     pthread_mutex_unlock(&g_dyn_lock);
-    app_logf("dyn_libs", "Loaded %s", loaded_name);
     return &g_ssl;
 }
 
@@ -176,7 +174,6 @@ const dyn_expat_api_t *dyn_expat_get(void)
     g_expat.loaded = true;
     g_expat_state = 1;
     pthread_mutex_unlock(&g_dyn_lock);
-    app_logf("dyn_libs", "Loaded libexpat.so.1");
     return &g_expat;
 }
 
@@ -229,7 +226,6 @@ const dyn_sqlite_api_t *dyn_sqlite_get(void)
     g_sqlite.loaded = true;
     g_sqlite_state = 1;
     pthread_mutex_unlock(&g_dyn_lock);
-    app_logf("dyn_libs", "Loaded libsqlite3.so.0");
     return &g_sqlite;
 }
 

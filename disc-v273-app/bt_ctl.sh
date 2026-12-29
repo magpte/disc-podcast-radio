@@ -250,11 +250,29 @@ bluetooth_disconnect() {
     if bt info "$address" > "$result_file" 2>&1 && grep -q 'Connected: no' "$result_file"; then
         bt_link=
         emit LINK ""
-        emit STATUS "Disconnected"
+        emit STATUS "蓝牙已断开，已切换有线输出"
     else
         emit STATUS "Disconnect failed"
         return 1
     fi
+}
+
+bluetooth_check_link() {
+    if [ -n "$bt_link" ]; then
+        con_out=$(hcitool con 2>/dev/null)
+        if [ $? -eq 0 ]; then
+            case "$con_out" in
+                *Connections:*)
+                    if ! printf '%s\n' "$con_out" | grep -iq "$bt_link"; then
+                        bt_link=
+                        emit LINK ""
+                        emit STATUS "蓝牙已断开，已切换有线输出"
+                    fi
+                    ;;
+            esac
+        fi
+    fi
+    emit CHECK_OK ""
 }
 
 if ps w | awk '/[m]q_player/ && !/--app/ { found = 1 } END { exit !found }'; then
@@ -282,6 +300,10 @@ while IFS="$separator" read -r op address dev_name _rest; do
         scan) emit_paired_devices ;;
         connect) bluetooth_connect ;;
         disconnect) bluetooth_disconnect ;;
+        check)
+            bluetooth_check_link
+            continue
+            ;;
         autoconnect)
             emit_paired_devices
             bluetooth_auto_connect

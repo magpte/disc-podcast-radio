@@ -26,9 +26,11 @@ static pthread_t g_rss_thread;
 static bool g_rss_running;
 static atomic_bool g_rss_stop;
 static bool g_rss_refresh_req;
+static bool g_rss_export_pod_tf_req;
 static rss_catalog_cb g_on_change;
 static char g_tf_mount_override[PATH_MAX];
 static char g_xyz_base[256] = "https://www.xiaoyuzhoufm.com";
+static char g_itunes_base[256] = "https://itunes.apple.com";
 static time_t g_last_pod_tf_mtime;
 static time_t g_last_rad_tf_mtime;
 
@@ -48,6 +50,20 @@ void rss_sync_set_xiaoyuzhou_base(const char *base_url)
         util_copy_str(g_xyz_base, sizeof(g_xyz_base), base_url);
     else
         util_copy_str(g_xyz_base, sizeof(g_xyz_base), "https://www.xiaoyuzhoufm.com");
+    pthread_mutex_unlock(&g_rss_lock);
+}
+
+void rss_sync_set_itunes_base(const char *base_url)
+{
+    pthread_mutex_lock(&g_rss_lock);
+    if (base_url && base_url[0]) {
+        util_copy_str(g_itunes_base, sizeof(g_itunes_base), base_url);
+        size_t n = strlen(g_itunes_base);
+        while (n > 0 && g_itunes_base[n - 1] == '/')
+            g_itunes_base[--n] = '\0';
+    } else {
+        util_copy_str(g_itunes_base, sizeof(g_itunes_base), "https://itunes.apple.com");
+    }
     pthread_mutex_unlock(&g_rss_lock);
 }
 
@@ -904,13 +920,14 @@ static bool parse_tf_radios(const char *content, store_station_t **out_arr, unsi
     char *dup = strdup(content);
     if (!dup)
         return false;
-    store_station_t *arr = calloc(MAX_RADIO_CATS * MAX_RADIO_STATIONS, sizeof(*arr));
+    unsigned int cap = 64;
+    unsigned int max_cnt = MAX_RADIO_TOTAL;
+    store_station_t *arr = calloc(cap, sizeof(*arr));
     if (!arr) {
         free(dup);
         return false;
     }
     unsigned int cnt = 0;
-    unsigned int max_cnt = MAX_RADIO_CATS * MAX_RADIO_STATIONS;
     char cur_cat[48] = "网络电台";
     char *line = dup;
     while (line && *line && cnt < max_cnt) {
@@ -951,15 +968,28 @@ static bool parse_tf_radios(const char *content, store_station_t **out_arr, unsi
         }
         for (int i = 0; i < nf; ++i)
             util_trim_ws(f[i]);
-        if (nf == 3 && f[1][0] && util_url_is_http(f[2])) {
-            util_copy_str(arr[cnt].category, sizeof(arr[cnt].category), f[0][0] ? f[0] : "网络电台");
-            util_copy_str(arr[cnt].name, sizeof(arr[cnt].name), f[1]);
-            util_copy_str(arr[cnt].url, sizeof(arr[cnt].url), f[2]);
-            ++cnt;
-        } else if (nf == 2 && f[0][0] && util_url_is_http(f[1])) {
-            util_copy_str(arr[cnt].category, sizeof(arr[cnt].category), cur_cat[0] ? cur_cat : "网络电台");
-            util_copy_str(arr[cnt].name, sizeof(arr[cnt].name), f[0]);
-            util_copy_str(arr[cnt].url, sizeof(arr[cnt].url), f[1]);
+        if ((nf == 3 && f[1][0] && util_url_is_http(f[2])) ||
+            (nf == 2 && f[0][0] && util_url_is_http(f[1]))) {
+            if (cnt >= cap) {
+                unsigned int ncap = cap * 2U;
+                if (ncap > max_cnt)
+                    ncap = max_cnt;
+                store_station_t *narr = realloc(arr, (size_t)ncap * sizeof(*arr));
+                if (!narr)
+                    break;
+                memset(narr + cap, 0, (size_t)(ncap - cap) * sizeof(*narr));
+                arr = narr;
+                cap = ncap;
+            }
+            if (nf == 3) {
+                util_copy_str(arr[cnt].category, sizeof(arr[cnt].category), f[0][0] ? f[0] : "网络电台");
+                util_copy_str(arr[cnt].name, sizeof(arr[cnt].name), f[1]);
+                util_copy_str(arr[cnt].url, sizeof(arr[cnt].url), f[2]);
+            } else {
+                util_copy_str(arr[cnt].category, sizeof(arr[cnt].category), cur_cat[0] ? cur_cat : "网络电台");
+                util_copy_str(arr[cnt].name, sizeof(arr[cnt].name), f[0]);
+                util_copy_str(arr[cnt].url, sizeof(arr[cnt].url), f[1]);
+            }
             ++cnt;
         }
         line = nl ? nl + 1 : NULL;
@@ -1121,6 +1151,681 @@ bool rss_sync_tf_once(const char *mount_dir, bool first_run,
     return true;
 }
 
+/* ======================== Streaming libcurl + Expat XML fetch ======================== */
+
+enum {
+    STREAM_XML_SNIFF = 0,
+    STREAM_XML_EXPAT = 1,
+    STREAM_XML_BUFFERED = 2
+};
+
+typedef struct {
+    const char *feed_url;
+    int http_status;
+    char etag[128];
+    char last_mod[128];
+    char content_type[128];
+    atomic_bool *abort_flag;
+    bool (*abort_cb)(void *);
+    void *abort_ctx;
+
+    strbuf_t head;
+    int mode;
+    const dyn_expat_api_t *exp;
+    void *parser;
+    xml_parse_ctx_t xctx;
+    bool reached_cap;
+    bool xml_err;
+    bool overflow;
+} stream_xml_ctx_t;
+
+static inline bool stream_xml_aborted(const stream_xml_ctx_t *ctx)
+{
+    if (!ctx)
+        return false;
+    if (ctx->abort_flag && atomic_load(ctx->abort_flag))
+        return true;
+    if (ctx->abort_cb && ctx->abort_cb(ctx->abort_ctx))
+        return true;
+    return false;
+}
+
+static size_t stream_xml_header_cb(char *buf, size_t size, size_t nitems, void *userdata)
+{
+    stream_xml_ctx_t *ctx = userdata;
+    size_t len = size * nitems;
+    if (len >= 5 && strncasecmp(buf, "HTTP/", 5) == 0) {
+        ctx->etag[0] = '\0';
+        ctx->last_mod[0] = '\0';
+        ctx->content_type[0] = '\0';
+        ctx->http_status = 0;
+        const char *sp = memchr(buf, ' ', len);
+        if (sp && (size_t)(sp - buf + 1) < len)
+            ctx->http_status = atoi(sp + 1);
+        return len;
+    }
+    if (len >= 5 && strncasecmp(buf, "etag:", 5) == 0) {
+        char tmp[128];
+        size_t cp = (len - 5 < sizeof(tmp) - 1) ? len - 5 : sizeof(tmp) - 1;
+        memcpy(tmp, buf + 5, cp);
+        tmp[cp] = '\0';
+        util_trim_ws(tmp);
+        util_copy_str(ctx->etag, sizeof(ctx->etag), tmp);
+    } else if (len >= 14 && strncasecmp(buf, "last-modified:", 14) == 0) {
+        char tmp[128];
+        size_t cp = (len - 14 < sizeof(tmp) - 1) ? len - 14 : sizeof(tmp) - 1;
+        memcpy(tmp, buf + 14, cp);
+        tmp[cp] = '\0';
+        util_trim_ws(tmp);
+        util_copy_str(ctx->last_mod, sizeof(ctx->last_mod), tmp);
+    } else if (len >= 13 && strncasecmp(buf, "content-type:", 13) == 0) {
+        char tmp[128];
+        size_t cp = (len - 13 < sizeof(tmp) - 1) ? len - 13 : sizeof(tmp) - 1;
+        memcpy(tmp, buf + 13, cp);
+        tmp[cp] = '\0';
+        util_trim_ws(tmp);
+        util_copy_str(ctx->content_type, sizeof(ctx->content_type), tmp);
+    }
+    return len;
+}
+
+static size_t stream_xml_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata)
+{
+    stream_xml_ctx_t *ctx = userdata;
+    if (stream_xml_aborted(ctx))
+        return 0;
+    size_t total = size * nmemb;
+    if (total == 0)
+        return 0;
+    if (ctx->http_status >= 300 || (ctx->http_status != 0 && ctx->http_status < 200))
+        return total;
+
+    if (ctx->mode == STREAM_XML_SNIFF) {
+        if (ctx->head.len + total > RSS_MAX_BODY_BYTES) {
+            ctx->overflow = true;
+            return 0;
+        }
+        if (!sb_append_len(&ctx->head, ptr, total))
+            return 0;
+        if (ctx->head.len < 512)
+            return total;
+
+        const char *s = ctx->head.data;
+        size_t slen = ctx->head.len;
+        if (slen >= 3 && (unsigned char)s[0] == 0xEF &&
+            (unsigned char)s[1] == 0xBB && (unsigned char)s[2] == 0xBF) {
+            s += 3;
+            slen -= 3;
+        }
+        while (slen > 0 && (unsigned char)*s <= ' ') {
+            ++s;
+            --slen;
+        }
+        if (slen == 0)
+            return total;
+
+        char enc_name[32];
+        size_t enc_off = 0, enc_len = 0;
+        bool is_html = (slen >= 14 && strncasecmp(s, "<!doctype html", 14) == 0) ||
+                       (slen >= 5 && strncasecmp(s, "<html", 5) == 0);
+        bool non_utf8 = detect_non_utf8_decl(s, slen, enc_name, sizeof(enc_name), &enc_off, &enc_len) != NULL;
+        if (is_html || non_utf8) {
+            ctx->mode = STREAM_XML_BUFFERED;
+            return total;
+        }
+
+        const dyn_expat_api_t *exp = dyn_expat_get();
+        void *parser = exp ? exp->XML_ParserCreate(NULL) : NULL;
+        if (!exp || !parser) {
+            if (parser && exp)
+                exp->XML_ParserFree(parser);
+            ctx->mode = STREAM_XML_BUFFERED;
+            return total;
+        }
+
+        ctx->exp = exp;
+        ctx->parser = parser;
+        memset(&ctx->xctx, 0, sizeof(ctx->xctx));
+        ctx->xctx.feed_url = ctx->feed_url ? ctx->feed_url : "";
+        sb_init(&ctx->xctx.text);
+        exp->XML_SetUserData(parser, &ctx->xctx);
+        exp->XML_SetElementHandler(parser, xml_start_el, xml_end_el);
+        exp->XML_SetCharacterDataHandler(parser, xml_cdata);
+        exp->XML_SetUnknownEncodingHandler(parser, xml_unknown_enc, NULL);
+        ctx->mode = STREAM_XML_EXPAT;
+
+        int st = exp->XML_Parse(parser, s, (int)slen, 0);
+        sb_free(&ctx->head);
+        if (ctx->xctx.ep_count >= MAX_POD_EPS) {
+            ctx->reached_cap = true;
+            return 0;
+        }
+        if (st == DYN_XML_STATUS_ERROR) {
+            ctx->xml_err = true;
+            return 0;
+        }
+        return total;
+    }
+
+    if (ctx->mode == STREAM_XML_EXPAT) {
+        int st = ctx->exp->XML_Parse(ctx->parser, ptr, (int)total, 0);
+        if (ctx->xctx.ep_count >= MAX_POD_EPS) {
+            ctx->reached_cap = true;
+            return 0;
+        }
+        if (st == DYN_XML_STATUS_ERROR) {
+            ctx->xml_err = true;
+            return 0;
+        }
+        return total;
+    }
+
+    /* STREAM_XML_BUFFERED */
+    if (ctx->head.len + total > RSS_MAX_BODY_BYTES) {
+        ctx->overflow = true;
+        return 0;
+    }
+    if (!sb_append_len(&ctx->head, ptr, total))
+        return 0;
+    return total;
+}
+
+static int stream_xml_xferinfo_cb(void *clientp, int64_t dltotal, int64_t dlnow,
+                                  int64_t ultotal, int64_t ulnow)
+{
+    (void)dltotal;
+    (void)dlnow;
+    (void)ultotal;
+    (void)ulnow;
+    return stream_xml_aborted((const stream_xml_ctx_t *)clientp) ? 1 : 0;
+}
+
+static void stream_xml_ctx_cleanup(stream_xml_ctx_t *ctx, bool free_eps)
+{
+    if (ctx->parser && ctx->exp) {
+        ctx->exp->XML_ParserFree(ctx->parser);
+        ctx->parser = NULL;
+    }
+    sb_free(&ctx->xctx.text);
+    sb_free(&ctx->head);
+    if (free_eps) {
+        free(ctx->xctx.eps);
+        ctx->xctx.eps = NULL;
+        ctx->xctx.ep_count = 0;
+        ctx->xctx.ep_cap = 0;
+    }
+}
+
+static int do_stream_xml_once(const dyn_curl_api_t *curl, const char *url,
+                              const char *etag, const char *last_mod,
+                              long timeout_sec, bool verify_tls,
+                              char *feed_title_out, size_t title_sz,
+                              pod_ep_t **eps_out, unsigned int *ep_count_out,
+                              char *etag_out, size_t etag_sz,
+                              char *lm_out, size_t lm_sz,
+                              int *http_status_out, int *curl_rc_out,
+                              atomic_bool *abort_flag,
+                              bool (*abort_cb)(void *), void *abort_ctx)
+{
+    void *h = curl->easy_init();
+    if (!h)
+        return RSS_ERR;
+
+    stream_xml_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.feed_url = url;
+    ctx.abort_flag = abort_flag;
+    ctx.abort_cb = abort_cb;
+    ctx.abort_ctx = abort_ctx;
+    sb_init(&ctx.head);
+
+    void *hdrs = NULL;
+    if (etag && etag[0]) {
+        char line[192];
+        snprintf(line, sizeof(line), "If-None-Match: %s", etag);
+        hdrs = curl->slist_append(hdrs, line);
+    }
+    if (last_mod && last_mod[0]) {
+        char line[192];
+        snprintf(line, sizeof(line), "If-Modified-Since: %s", last_mod);
+        hdrs = curl->slist_append(hdrs, line);
+    }
+    hdrs = curl->slist_append(hdrs, "Accept: application/rss+xml, application/xml, text/xml, application/atom+xml, text/html, */*");
+
+    long eff_timeout = timeout_sec > 0 ? timeout_sec : 25L;
+    long conn_timeout = eff_timeout < 12L ? eff_timeout : 12L;
+    dyn_curl_setopt_ptr(curl, h, DYN_CURLOPT_URL, url);
+    dyn_curl_setopt_ptr(curl, h, DYN_CURLOPT_USERAGENT, APP_USER_AGENT);
+    dyn_curl_setopt_ptr(curl, h, DYN_CURLOPT_ACCEPT_ENCODING, "");
+    dyn_curl_setopt_ptr(curl, h, DYN_CURLOPT_HTTPHEADER, hdrs);
+    dyn_curl_setopt_long(curl, h, DYN_CURLOPT_FOLLOWLOCATION, 1L);
+    dyn_curl_setopt_long(curl, h, DYN_CURLOPT_MAXREDIRS, 5L);
+    dyn_curl_setopt_long(curl, h, DYN_CURLOPT_CONNECTTIMEOUT, conn_timeout);
+    dyn_curl_setopt_long(curl, h, DYN_CURLOPT_TIMEOUT, eff_timeout);
+    dyn_curl_setopt_long(curl, h, DYN_CURLOPT_NOSIGNAL, 1L);
+    dyn_curl_setopt_long(curl, h, DYN_CURLOPT_IPRESOLVE, DYN_CURL_IPRESOLVE_V4);
+    dyn_curl_setopt_long(curl, h, DYN_CURLOPT_NOPROGRESS, 0L);
+    dyn_curl_setopt_fn(curl, h, DYN_CURLOPT_WRITEFUNCTION, (void *)stream_xml_write_cb);
+    dyn_curl_setopt_ptr(curl, h, DYN_CURLOPT_WRITEDATA, &ctx);
+    dyn_curl_setopt_fn(curl, h, DYN_CURLOPT_HEADERFUNCTION, (void *)stream_xml_header_cb);
+    dyn_curl_setopt_ptr(curl, h, DYN_CURLOPT_HEADERDATA, &ctx);
+    dyn_curl_setopt_fn(curl, h, DYN_CURLOPT_XFERINFOFUNCTION, (void *)stream_xml_xferinfo_cb);
+    dyn_curl_setopt_ptr(curl, h, DYN_CURLOPT_XFERINFODATA, &ctx);
+    dyn_curl_setopt_long(curl, h, DYN_CURLOPT_SSL_VERIFYPEER, verify_tls ? 1L : 0L);
+    dyn_curl_setopt_long(curl, h, DYN_CURLOPT_SSL_VERIFYHOST, verify_tls ? 2L : 0L);
+#ifdef __mips__
+    dyn_curl_setopt_ptr(curl, h, DYN_CURLOPT_CAPATH, "/etc/ssl/certs");
+#endif
+
+    int rc = curl->easy_perform(h);
+    if (curl_rc_out)
+        *curl_rc_out = rc;
+
+    long status = 0;
+    curl->easy_getinfo(h, DYN_CURLINFO_RESPONSE_CODE, &status);
+    if (http_status_out)
+        *http_status_out = (int)status;
+    if (etag_out && etag_sz > 0)
+        util_copy_str(etag_out, etag_sz, ctx.etag);
+    if (lm_out && lm_sz > 0)
+        util_copy_str(lm_out, lm_sz, ctx.last_mod);
+
+    if (hdrs)
+        curl->slist_free_all(hdrs);
+    curl->easy_cleanup(h);
+
+    if (stream_xml_aborted(&ctx)) {
+        stream_xml_ctx_cleanup(&ctx, true);
+        return RSS_ABORTED;
+    }
+
+    if (ctx.reached_cap && ctx.xctx.ep_count > 0) {
+        if (feed_title_out && title_sz > 0)
+            util_copy_str(feed_title_out, title_sz,
+                          ctx.xctx.feed_title[0] ? ctx.xctx.feed_title : "未命名播客");
+        *eps_out = ctx.xctx.eps;
+        *ep_count_out = ctx.xctx.ep_count;
+        stream_xml_ctx_cleanup(&ctx, false);
+        return RSS_OK;
+    }
+
+    if (status == 304) {
+        stream_xml_ctx_cleanup(&ctx, true);
+        return RSS_NOT_MODIFIED;
+    }
+
+    if (ctx.mode == STREAM_XML_EXPAT) {
+        if (rc == DYN_CURLE_OK && !ctx.xml_err && ctx.parser && ctx.exp)
+            (void)ctx.exp->XML_Parse(ctx.parser, "", 0, 1);
+        if (ctx.xctx.ep_count > 0) {
+            if (feed_title_out && title_sz > 0)
+                util_copy_str(feed_title_out, title_sz,
+                              ctx.xctx.feed_title[0] ? ctx.xctx.feed_title : "未命名播客");
+            *eps_out = ctx.xctx.eps;
+            *ep_count_out = ctx.xctx.ep_count;
+            stream_xml_ctx_cleanup(&ctx, false);
+            return RSS_OK;
+        }
+        stream_xml_ctx_cleanup(&ctx, true);
+        return (status >= 200 && status < 300) ? RSS_ERR : RSS_ERR_HTTP;
+    }
+
+    if (rc == DYN_CURLE_ABORTED_BY_CALLBACK) {
+        bool ov = ctx.overflow;
+        stream_xml_ctx_cleanup(&ctx, true);
+        return ov ? RSS_ERR : RSS_ABORTED;
+    }
+    if (rc != DYN_CURLE_OK) {
+        stream_xml_ctx_cleanup(&ctx, true);
+        return RSS_ERR;
+    }
+    if (status < 200 || status >= 300) {
+        stream_xml_ctx_cleanup(&ctx, true);
+        return RSS_ERR_HTTP;
+    }
+
+    int prc = RSS_ERR;
+    if (ctx.head.data && ctx.head.len > 0) {
+        prc = rss_parse_xml(ctx.head.data, ctx.head.len, url,
+                            feed_title_out, title_sz, eps_out, ep_count_out);
+    }
+    stream_xml_ctx_cleanup(&ctx, true);
+    return prc;
+}
+
+static int rss_stream_fetch_xml(const char *url, const char *etag, const char *last_mod,
+                                long timeout_sec,
+                                char *feed_title_out, size_t title_sz,
+                                pod_ep_t **eps_out, unsigned int *ep_count_out,
+                                char *etag_out, size_t etag_sz,
+                                char *lm_out, size_t lm_sz,
+                                int *http_status_out,
+                                atomic_bool *abort_flag,
+                                bool (*abort_cb)(void *), void *abort_ctx)
+{
+    if (feed_title_out && title_sz > 0) feed_title_out[0] = '\0';
+    if (eps_out) *eps_out = NULL;
+    if (ep_count_out) *ep_count_out = 0;
+    if (etag_out && etag_sz > 0) etag_out[0] = '\0';
+    if (lm_out && lm_sz > 0) lm_out[0] = '\0';
+    if (http_status_out) *http_status_out = 0;
+
+    const dyn_curl_api_t *curl = dyn_curl_get();
+    if (!curl || !url || !url[0])
+        return RSS_ERR;
+
+    char host[192] = {0};
+    bool is_https = false;
+    (void)util_url_extract_host(url, host, sizeof(host), NULL, &is_https);
+    bool verify_tls = !(is_https && tls_host_is_broken(host));
+
+    int curl_rc = 0;
+    int status = 0;
+    int r = do_stream_xml_once(curl, url, etag, last_mod, timeout_sec, verify_tls,
+                               feed_title_out, title_sz, eps_out, ep_count_out,
+                               etag_out, etag_sz, lm_out, lm_sz, &status, &curl_rc,
+                               abort_flag, abort_cb, abort_ctx);
+    if (r == RSS_ERR && verify_tls && is_https && dyn_curl_is_ssl_error(curl_rc)) {
+        app_logf("rss", "TLS verify failed for %s (%s), retrying insecure",
+                 host, curl->easy_strerror(curl_rc));
+        tls_host_mark_broken(host);
+        r = do_stream_xml_once(curl, url, etag, last_mod, timeout_sec, false,
+                               feed_title_out, title_sz, eps_out, ep_count_out,
+                               etag_out, etag_sz, lm_out, lm_sz, &status, &curl_rc,
+                               abort_flag, abort_cb, abort_ctx);
+    }
+    if (http_status_out)
+        *http_status_out = status;
+    if (r == RSS_ERR && curl_rc != 0 && curl_rc != 23)
+        app_logf("rss", "Stream fetch failed (%s): curl_rc=%d http=%d (%s)",
+                 url, curl_rc, status, curl->easy_strerror(curl_rc));
+    return r;
+}
+
+/* ======================== Apple iTunes episode lookup ======================== */
+
+static bool is_numeric_itunes_id(const char *s)
+{
+    if (!s || !s[0])
+        return false;
+    size_t len = strlen(s);
+    if (len < 6 || len > 20)
+        return false;
+    for (size_t i = 0; i < len; ++i) {
+        if (!isdigit((unsigned char)s[i]))
+            return false;
+    }
+    return true;
+}
+
+static void extract_itunes_id_str(const mjson_val_t *v, char *out, size_t out_sz)
+{
+    if (!out || out_sz == 0)
+        return;
+    out[0] = '\0';
+    if (!v)
+        return;
+    if (v->type == MJSON_STRING && v->str_val) {
+        util_copy_str(out, out_sz, v->str_val);
+    } else if (v->type == MJSON_NUMBER) {
+        long long iv = (long long)v->num_val;
+        if (iv > 0)
+            snprintf(out, out_sz, "%lld", iv);
+    }
+}
+
+int rss_parse_itunes_episodes_json(const char *json, size_t len,
+                                   rss_itunes_meta_t *meta_out,
+                                   pod_ep_t **eps_out,
+                                   unsigned int *ep_count_out)
+{
+    if (meta_out) memset(meta_out, 0, sizeof(*meta_out));
+    if (eps_out) *eps_out = NULL;
+    if (ep_count_out) *ep_count_out = 0;
+    if (!json || len == 0)
+        return RSS_ERR;
+
+    mjson_val_t *root = mjson_parse(json, len);
+    if (!root || root->type != MJSON_OBJECT) {
+        mjson_free(root);
+        return RSS_ERR;
+    }
+
+    const mjson_val_t *results = mjson_get(root, "results");
+    size_t n = mjson_arr_len(results);
+    if (n == 0) {
+        mjson_free(root);
+        return RSS_ERR;
+    }
+
+    pod_ep_t *eps = NULL;
+    unsigned int ecnt = 0;
+    unsigned int ecap = 0;
+    bool got_meta = false;
+
+    for (size_t i = 0; i < n; ++i) {
+        const mjson_val_t *it = mjson_arr_get(results, i);
+        if (!it || it->type != MJSON_OBJECT)
+            continue;
+        const char *wtype = mjson_str(mjson_get(it, "wrapperType"));
+        const char *ep_url = mjson_str(mjson_get(it, "episodeUrl"));
+        const char *feed_url = mjson_str(mjson_get(it, "feedUrl"));
+
+        if ((wtype && strcmp(wtype, "collection") == 0) ||
+            (feed_url && util_url_is_http(feed_url) && (!ep_url || !ep_url[0]))) {
+            if (meta_out && !got_meta) {
+                extract_itunes_id_str(mjson_get(it, "collectionId"), meta_out->itunes_id, sizeof(meta_out->itunes_id));
+                const char *cname = mjson_str(mjson_get(it, "collectionName"));
+                const char *artist = mjson_str(mjson_get(it, "artistName"));
+                const char *genre = mjson_str(mjson_get(it, "primaryGenreName"));
+                util_copy_str(meta_out->title, sizeof(meta_out->title), cname ? cname : "");
+                util_copy_str(meta_out->author, sizeof(meta_out->author), artist ? artist : "");
+                util_copy_str(meta_out->genre, sizeof(meta_out->genre), genre ? genre : "");
+                if (feed_url && util_url_is_http(feed_url))
+                    util_copy_str(meta_out->feed_url, sizeof(meta_out->feed_url), feed_url);
+                meta_out->ep_count = (int)mjson_num(mjson_get(it, "trackCount"), 0);
+                got_meta = true;
+            }
+            continue;
+        }
+
+        if (eps_out && ep_count_out && ecnt < MAX_POD_EPS &&
+            ((wtype && strcmp(wtype, "podcastEpisode") == 0) || (ep_url && ep_url[0]))) {
+            const char *tname = mjson_str(mjson_get(it, "trackName"));
+            if (!tname || !tname[0] || !ep_url || !util_url_is_http(ep_url))
+                continue;
+            if (ecnt == ecap) {
+                unsigned int ncap = ecap ? ecap * 2U : 32U;
+                if (ncap > MAX_POD_EPS)
+                    ncap = MAX_POD_EPS;
+                pod_ep_t *ne = realloc(eps, (size_t)ncap * sizeof(*ne));
+                if (!ne)
+                    break;
+                eps = ne;
+                ecap = ncap;
+            }
+            memset(&eps[ecnt], 0, sizeof(eps[ecnt]));
+            util_copy_str(eps[ecnt].title, sizeof(eps[ecnt].title), tname);
+            util_copy_str(eps[ecnt].url, sizeof(eps[ecnt].url), ep_url);
+            double ms = mjson_num(mjson_get(it, "trackTimeMillis"), 0);
+            eps[ecnt].duration_sec = ms > 0 ? (int)(ms / 1000.0) : 0;
+            ++ecnt;
+        }
+    }
+
+    mjson_free(root);
+    if (ecnt > 0 && eps_out && ep_count_out) {
+        *eps_out = eps;
+        *ep_count_out = ecnt;
+        return RSS_OK;
+    }
+    free(eps);
+    if (meta_out && meta_out->feed_url[0])
+        return RSS_OK;
+    return RSS_ERR;
+}
+
+int rss_fetch_itunes_episodes(const char *itunes_id,
+                              rss_itunes_meta_t *meta_out,
+                              pod_ep_t **eps_out,
+                              unsigned int *ep_count_out,
+                              long timeout_sec,
+                              atomic_bool *abort_flag,
+                              bool (*abort_cb)(void *), void *abort_ctx)
+{
+    if (meta_out) memset(meta_out, 0, sizeof(*meta_out));
+    if (eps_out) *eps_out = NULL;
+    if (ep_count_out) *ep_count_out = 0;
+    if (!itunes_id || !itunes_id[0])
+        return RSS_ERR;
+
+    pthread_mutex_lock(&g_rss_lock);
+    char base[256];
+    util_copy_str(base, sizeof(base), g_itunes_base);
+    pthread_mutex_unlock(&g_rss_lock);
+
+    char url[512];
+    snprintf(url, sizeof(url),
+             "%s/lookup?id=%s&country=cn&media=podcast&entity=podcastEpisode&limit=100",
+             base, itunes_id);
+
+    rss_fetch_result_t res;
+    int rc = rss_fetch_url_ex(url, NULL, NULL, APP_USER_AGENT,
+                              2U * 1024U * 1024U, timeout_sec > 0 ? timeout_sec : 12L,
+                              &res, abort_flag, abort_cb, abort_ctx);
+    if (rc == RSS_ABORTED) {
+        rss_fetch_result_free(&res);
+        return RSS_ABORTED;
+    }
+    if (rc != RSS_OK || !res.body || res.body_len == 0) {
+        rss_fetch_result_free(&res);
+        return (rc == RSS_ERR_HTTP) ? RSS_ERR_HTTP : RSS_ERR;
+    }
+    int prc = rss_parse_itunes_episodes_json(res.body, res.body_len,
+                                             meta_out, eps_out, ep_count_out);
+    rss_fetch_result_free(&res);
+    return prc;
+}
+
+/* ======================== Single-feed fetch & parse ======================== */
+
+int rss_fetch_and_parse_feed(const char *feed_url,
+                             char *feed_title_out, size_t title_sz,
+                             pod_ep_t **eps_out, unsigned int *ep_count_out,
+                             char *etag_out, size_t etag_sz,
+                             char *last_mod_out, size_t lm_sz,
+                             bool *used_xyz_fallback_out,
+                             long timeout_sec,
+                             atomic_bool *abort_flag,
+                             bool (*abort_cb)(void *), void *abort_ctx)
+{
+    if (feed_title_out && title_sz > 0) feed_title_out[0] = '\0';
+    if (eps_out) *eps_out = NULL;
+    if (ep_count_out) *ep_count_out = 0;
+    if (etag_out && etag_sz > 0) etag_out[0] = '\0';
+    if (last_mod_out && lm_sz > 0) last_mod_out[0] = '\0';
+    if (used_xyz_fallback_out) *used_xyz_fallback_out = false;
+    if (!feed_url || !feed_url[0] || !eps_out || !ep_count_out)
+        return RSS_ERR;
+
+    long eff_to = timeout_sec > 0 ? timeout_sec : 25L;
+    char parsed_title[64] = {0};
+    char etag[128] = {0};
+    char lm[128] = {0};
+    pod_ep_t *eps = NULL;
+    unsigned int ep_count = 0;
+    int status = 0;
+
+    int rc = rss_stream_fetch_xml(feed_url, NULL, NULL, eff_to,
+                                  parsed_title, sizeof(parsed_title),
+                                  &eps, &ep_count,
+                                  etag, sizeof(etag), lm, sizeof(lm),
+                                  &status, abort_flag, abort_cb, abort_ctx);
+    if (rc == RSS_ABORTED) {
+        free(eps);
+        return RSS_ABORTED;
+    }
+
+    bool used_xyz_fallback = false;
+    if (rc != RSS_OK || ep_count == 0) {
+        free(eps);
+        eps = NULL;
+        ep_count = 0;
+        char xyz_url[512];
+        if (xiaoyuzhou_page_url_for_feed(feed_url, xyz_url, sizeof(xyz_url))) {
+            rss_fetch_result_t hres;
+            int hrc = rss_fetch_url_ex(xyz_url, NULL, NULL,
+                                       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36",
+                                       RSS_MAX_BODY_BYTES, eff_to, &hres, abort_flag,
+                                       abort_cb, abort_ctx);
+            if (hrc == RSS_ABORTED) {
+                rss_fetch_result_free(&hres);
+                return RSS_ABORTED;
+            }
+            if (hrc == RSS_OK && hres.body && hres.body_len > 0) {
+                if (rss_parse_xiaoyuzhou_html(hres.body, hres.body_len,
+                                              parsed_title, sizeof(parsed_title),
+                                              &eps, &ep_count) == RSS_OK && ep_count > 0) {
+                    used_xyz_fallback = true;
+                    rc = RSS_OK;
+                }
+            }
+            rss_fetch_result_free(&hres);
+        }
+    }
+
+    if (rc == RSS_OK && ep_count > 0) {
+        if (feed_title_out && title_sz > 0)
+            util_copy_str(feed_title_out, title_sz, parsed_title);
+        if (etag_out && etag_sz > 0 && !used_xyz_fallback)
+            util_copy_str(etag_out, etag_sz, etag);
+        if (last_mod_out && lm_sz > 0 && !used_xyz_fallback)
+            util_copy_str(last_mod_out, lm_sz, lm);
+        if (used_xyz_fallback_out)
+            *used_xyz_fallback_out = used_xyz_fallback;
+        *eps_out = eps;
+        *ep_count_out = ep_count;
+        return RSS_OK;
+    }
+
+    free(eps);
+    return (rc == RSS_ERR_HTTP) ? RSS_ERR_HTTP : RSS_ERR;
+}
+
+bool rss_sync_export_podcasts_tf_now(const char *mount_dir)
+{
+    if (!mount_dir || !mount_dir[0])
+        return false;
+    char *content = build_podcasts_tf_content();
+    if (!content)
+        return false;
+    char ppath[PATH_MAX + 64];
+    snprintf(ppath, sizeof(ppath), "%s/podcasts.txt", mount_dir);
+    bool ok = util_write_file_atomic(ppath, content, strlen(content));
+    if (ok) {
+        char hex[17];
+        util_fnv1a_64_hex(content, strlen(content), hex);
+        store_kv_set("tf_podcasts_hash", hex);
+        struct stat st;
+        if (stat(ppath, &st) == 0) {
+            pthread_mutex_lock(&g_rss_lock);
+            g_last_pod_tf_mtime = st.st_mtime;
+            pthread_mutex_unlock(&g_rss_lock);
+        }
+        app_logf("rss", "Exported podcasts.txt to TF card (hash=%s)", hex);
+    }
+    free(content);
+    return ok;
+}
+
+void rss_sync_request_export_podcasts_tf(void)
+{
+    pthread_mutex_lock(&g_rss_lock);
+    g_rss_export_pod_tf_req = true;
+    pthread_cond_broadcast(&g_rss_cond);
+    pthread_mutex_unlock(&g_rss_lock);
+}
+
 /* ======================== Background sync thread ======================== */
 
 static bool refresh_all_feeds(bool force)
@@ -1133,34 +1838,37 @@ static bool refresh_all_feeds(bool force)
     }
 
     bool any_changed = false;
+    unsigned int updated_cnt = 0;
+    unsigned int failed_cnt = 0;
     for (unsigned int i = 0; i < mcnt && !atomic_load(&g_rss_stop); ++i) {
-        uint64_t t0 = util_mono_ms();
-        rss_fetch_result_t res;
         const char *etag = force ? NULL : metas[i].etag;
         const char *lm = force ? NULL : metas[i].last_modified;
-        int rc = rss_fetch_url(metas[i].url, etag, lm, APP_USER_AGENT,
-                               RSS_MAX_BODY_BYTES, 25L, &res, &g_rss_stop);
+        char parsed_title[64] = {0};
+        char out_etag[128] = {0};
+        char out_lm[128] = {0};
+        pod_ep_t *eps = NULL;
+        unsigned int ep_count = 0;
+        int status = 0;
+
+        int rc = rss_stream_fetch_xml(metas[i].url, etag, lm, 25L,
+                                      parsed_title, sizeof(parsed_title),
+                                      &eps, &ep_count,
+                                      out_etag, sizeof(out_etag),
+                                      out_lm, sizeof(out_lm),
+                                      &status, &g_rss_stop, NULL, NULL);
         if (rc == RSS_ABORTED) {
-            rss_fetch_result_free(&res);
+            free(eps);
             break;
         }
         if (rc == RSS_NOT_MODIFIED) {
-            store_update_feed_validated(metas[i].url, res.etag, res.last_modified, (int64_t)time(NULL));
-            app_logf("rss", "HTTP 304 unchanged: %s (%llums)", metas[i].title,
-                     (unsigned long long)(util_mono_ms() - t0));
-            rss_fetch_result_free(&res);
+            store_update_feed_validated(metas[i].url, out_etag, out_lm, (int64_t)time(NULL));
+            free(eps);
         } else {
-            char parsed_title[64] = {0};
-            pod_ep_t *eps = NULL;
-            unsigned int ep_count = 0;
-            int prc = RSS_ERR;
-            if (rc == RSS_OK && res.body && res.body_len > 0) {
-                prc = rss_parse_xml(res.body, res.body_len, metas[i].url,
-                                    parsed_title, sizeof(parsed_title), &eps, &ep_count);
-            }
-            /* Xiaoyuzhou HTML fallback if RSS blocked or returned error */
-            bool used_xyz_fallback = false;
-            if (prc != RSS_OK) {
+            bool used_fallback = false;
+            if (rc != RSS_OK || ep_count == 0) {
+                free(eps);
+                eps = NULL;
+                ep_count = 0;
                 char xyz_url[512];
                 if (xiaoyuzhou_page_url_for_feed(metas[i].url, xyz_url, sizeof(xyz_url))) {
                     rss_fetch_result_t hres;
@@ -1168,28 +1876,39 @@ static bool refresh_all_feeds(bool force)
                                             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36",
                                             RSS_MAX_BODY_BYTES, 25L, &hres, &g_rss_stop);
                     if (hrc == RSS_OK && hres.body && hres.body_len > 0) {
-                        prc = rss_parse_xiaoyuzhou_html(hres.body, hres.body_len,
-                                                        parsed_title, sizeof(parsed_title), &eps, &ep_count);
-                        if (prc == RSS_OK)
-                            used_xyz_fallback = true;
+                        if (rss_parse_xiaoyuzhou_html(hres.body, hres.body_len,
+                                                      parsed_title, sizeof(parsed_title),
+                                                      &eps, &ep_count) == RSS_OK && ep_count > 0) {
+                            used_fallback = true;
+                            rc = RSS_OK;
+                        }
                     }
                     rss_fetch_result_free(&hres);
                 }
             }
-            if (prc == RSS_OK && ep_count > 0) {
+            if ((rc != RSS_OK || ep_count == 0) && is_numeric_itunes_id(metas[i].id)) {
+                free(eps);
+                eps = NULL;
+                ep_count = 0;
+                if (rss_fetch_itunes_episodes(metas[i].id, NULL, &eps, &ep_count,
+                                              15L, &g_rss_stop, NULL, NULL) == RSS_OK && ep_count > 0) {
+                    used_fallback = true;
+                    rc = RSS_OK;
+                }
+            }
+            if (rc == RSS_OK && ep_count > 0) {
                 const char *title = parsed_title[0] ? parsed_title : metas[i].title;
                 store_save_feed_episodes(metas[i].url, title,
-                                         used_xyz_fallback ? "" : res.etag,
-                                         used_xyz_fallback ? "" : res.last_modified,
+                                         used_fallback ? "" : out_etag,
+                                         used_fallback ? "" : out_lm,
                                          (int64_t)time(NULL), eps, ep_count);
                 any_changed = true;
-                app_logf("rss", "Updated <%s>: %u episodes (%llums)",
-                         title, ep_count, (unsigned long long)(util_mono_ms() - t0));
+                ++updated_cnt;
             } else {
-                app_logf("rss", "Refresh failed: %s (rc=%d, status=%d)", metas[i].url, rc, res.status_code);
+                ++failed_cnt;
+                app_logf("rss", "Refresh failed: %s (rc=%d, status=%d)", metas[i].url, rc, status);
             }
             free(eps);
-            rss_fetch_result_free(&res);
         }
 
         /* Pace between feeds (1s) so Wi-Fi stays responsive for streaming. */
@@ -1204,6 +1923,8 @@ static bool refresh_all_feeds(bool force)
         }
     }
     free(metas);
+    if (updated_cnt > 0 || failed_cnt > 0)
+        app_logf("rss", "Refresh summary: total=%u updated=%u failed=%u", mcnt, updated_cnt, failed_cnt);
     return any_changed;
 }
 
@@ -1226,6 +1947,7 @@ static void *rss_worker_main(void *arg)
         uint64_t now = util_mono_ms();
         bool do_refresh = false;
         bool force = false;
+        bool do_export_pod = false;
 
         pthread_mutex_lock(&g_rss_lock);
         if (g_rss_refresh_req) {
@@ -1233,7 +1955,15 @@ static void *rss_worker_main(void *arg)
             do_refresh = true;
             force = true;
         }
+        if (g_rss_export_pod_tf_req) {
+            g_rss_export_pod_tf_req = false;
+            do_export_pod = true;
+        }
         pthread_mutex_unlock(&g_rss_lock);
+
+        /* Export pending UI subscribe/unsubscribe BEFORE checking TF mtime. */
+        if (do_export_pod && get_tf_mount(mount, sizeof(mount)))
+            rss_sync_export_podcasts_tf_now(mount);
 
         bool wifi_up = false;
         app_get_wifi_state(NULL, &wifi_up, NULL, 0, NULL, 0);
@@ -1251,6 +1981,18 @@ static void *rss_worker_main(void *arg)
             if (force && !changed && g_on_change)
                 g_on_change(true, false);
         }
+
+        /* Re-check pending export if subscribe occurred during refresh_all_feeds. */
+        pthread_mutex_lock(&g_rss_lock);
+        if (g_rss_export_pod_tf_req) {
+            g_rss_export_pod_tf_req = false;
+            do_export_pod = true;
+        } else {
+            do_export_pod = false;
+        }
+        pthread_mutex_unlock(&g_rss_lock);
+        if (do_export_pod && get_tf_mount(mount, sizeof(mount)))
+            rss_sync_export_podcasts_tf_now(mount);
 
         if ((util_mono_ms() - last_tf_check_ms) >= RSS_TF_CHECK_INTERVAL_MS) {
             last_tf_check_ms = util_mono_ms();
@@ -1271,7 +2013,7 @@ static void *rss_worker_main(void *arg)
         }
 
         pthread_mutex_lock(&g_rss_lock);
-        if (!atomic_load(&g_rss_stop) && !g_rss_refresh_req) {
+        if (!atomic_load(&g_rss_stop) && !g_rss_refresh_req && !g_rss_export_pod_tf_req) {
             struct timespec ts;
             clock_gettime(CLOCK_REALTIME, &ts);
             ts.tv_sec += 2;
@@ -1292,6 +2034,7 @@ int rss_sync_start(rss_catalog_cb on_change)
     g_on_change = on_change;
     atomic_store(&g_rss_stop, false);
     g_rss_refresh_req = false;
+    g_rss_export_pod_tf_req = false;
     if (pthread_create(&g_rss_thread, NULL, rss_worker_main, NULL) != 0) {
         pthread_mutex_unlock(&g_rss_lock);
         return -1;

@@ -18,6 +18,7 @@ audio_out *audio_out_open_ex(unsigned int rate, audio_out_abort_fn abort_cb, voi
 bool audio_out_is_bluetooth(const audio_out *out);
 unsigned int audio_out_get_rate(const audio_out *out);
 unsigned int audio_out_get_version(const audio_out *out);
+void audio_out_sync_version(audio_out *out);
 int audio_out_write(audio_out *out, const int32_t *frames, unsigned int count);
 int audio_out_write_ex(audio_out *out, const int32_t *frames, unsigned int count,
                        audio_out_abort_fn abort_cb, void *abort_ctx);

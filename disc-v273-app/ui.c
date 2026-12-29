@@ -3,6 +3,7 @@
 #include "app.h"
 #include "backend.h"
 #include "disc_hw.h"
+#include "discover_ui.h"
 #include "player.h"
 #include "status_bar.h"
 #include "version.h"
@@ -19,6 +20,8 @@
 #define VOL_ARC_TIMEOUT_MS 3500U
 #define CURVED_SAFE_R 172U
 #define EP_PAGE_SIZE 6U
+#define FEED_PAGE_SIZE 6U
+#define PL_PAGE_SIZE 6U
 #define RST_PAGE_SIZE 8U
 #define DL_PAGE_SIZE 6U
 
@@ -41,16 +44,83 @@ static bool ft_sm_ok, ft_md_ok, ft_lg_ok;
 #define COL_GREEN       lv_color_hex(0x4ADE80)
 #define COL_RED         lv_color_hex(0xF87171)
 
+/* 16x16 anti-aliased alpha-8 heart icons (recolored per state) */
+static const uint8_t k_heart_filled_map[16 * 16] = {
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x18, 0x83, 0xB7, 0x8B, 0x20, 0x20, 0x8B, 0xB7, 0x83, 0x18, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x24, 0xE7, 0xFF, 0xFF, 0xFF, 0xEF, 0xEF, 0xFF, 0xFF, 0xFF, 0xE7, 0x24, 0x00, 0x00,
+    0x00, 0x00, 0xB7, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xB7, 0x00, 0x00,
+    0x00, 0x10, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x10, 0x00,
+    0x00, 0x20, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x20, 0x00,
+    0x00, 0x0C, 0xFB, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFB, 0x0C, 0x00,
+    0x00, 0x00, 0xAB, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xAB, 0x00, 0x00,
+    0x00, 0x00, 0x18, 0xDF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xDF, 0x18, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x28, 0xEB, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xEB, 0x28, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x3C, 0xF3, 0xFF, 0xFF, 0xFF, 0xFF, 0xF3, 0x3C, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x54, 0xFB, 0xFF, 0xFF, 0xFB, 0x54, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x6C, 0xFF, 0xFF, 0x6C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x87, 0x87, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+};
+
+static const uint8_t k_heart_outline_map[16 * 16] = {
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x18, 0x83, 0xB7, 0x8B, 0x20, 0x20, 0x8B, 0xB7, 0x83, 0x18, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x24, 0xE7, 0xFF, 0xFF, 0xFF, 0xEF, 0xEF, 0xFF, 0xFF, 0xFF, 0xE7, 0x24, 0x00, 0x00,
+    0x00, 0x00, 0xB7, 0xFF, 0xDF, 0x87, 0xD3, 0xFF, 0xFF, 0xD3, 0x87, 0xDF, 0xFF, 0xB7, 0x00, 0x00,
+    0x00, 0x10, 0xFF, 0xF7, 0x1C, 0x00, 0x0C, 0x8F, 0x8F, 0x0C, 0x00, 0x1C, 0xF7, 0xFF, 0x10, 0x00,
+    0x00, 0x20, 0xFF, 0xDF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xDF, 0xFF, 0x20, 0x00,
+    0x00, 0x0C, 0xFB, 0xFB, 0x24, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x24, 0xFB, 0xFB, 0x0C, 0x00,
+    0x00, 0x00, 0xAB, 0xFF, 0xD7, 0x18, 0x00, 0x00, 0x00, 0x00, 0x18, 0xD7, 0xFF, 0xAB, 0x00, 0x00,
+    0x00, 0x00, 0x18, 0xDF, 0xFF, 0xC3, 0x0C, 0x00, 0x00, 0x0C, 0xC3, 0xFF, 0xDF, 0x18, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x28, 0xEB, 0xFF, 0xAF, 0x04, 0x04, 0xAF, 0xFF, 0xEB, 0x28, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x3C, 0xF3, 0xFF, 0x97, 0x97, 0xFF, 0xF3, 0x3C, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x54, 0xFB, 0xFF, 0xFF, 0xFB, 0x54, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x6C, 0xFF, 0xFF, 0x6C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x87, 0x87, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+};
+
+static const lv_img_dsc_t k_heart_filled_img = {
+    .header.cf = LV_IMG_CF_ALPHA_8BIT,
+    .header.always_zero = 0,
+    .header.reserved = 0,
+    .header.w = 16,
+    .header.h = 16,
+    .data_size = sizeof(k_heart_filled_map),
+    .data = k_heart_filled_map,
+};
+
+static const lv_img_dsc_t k_heart_outline_img = {
+    .header.cf = LV_IMG_CF_ALPHA_8BIT,
+    .header.always_zero = 0,
+    .header.reserved = 0,
+    .header.w = 16,
+    .header.h = 16,
+    .data_size = sizeof(k_heart_outline_map),
+    .data = k_heart_outline_map,
+};
+
 /* Screens */
 static lv_obj_t *scr_home;
 static lv_obj_t *scr_np;
 static lv_obj_t *scr_feeds;
 static lv_obj_t *scr_eps;
+static lv_obj_t *scr_playlist;
 static lv_obj_t *scr_rcats;
 static lv_obj_t *scr_rstations;
 static lv_obj_t *scr_downloads;
 static lv_obj_t *scr_dl_status;
 static lv_obj_t *scr_settings;
+static lv_obj_t *scr_poweroff;
+
+/* Poweroff animation widgets */
+static lv_obj_t *po_arc;
+static lv_obj_t *po_icon_bg;
+static lv_obj_t *po_title_lbl;
+static lv_obj_t *po_sub_lbl;
 
 /* Home widgets */
 static lv_obj_t *home_disc_dot;
@@ -87,18 +157,26 @@ static bool np_arc_scaled;
 static char last_np_title[192];
 
 /* Vertical scroll tracking for feeds & episodes */
-static lv_obj_t *feed_clips[MAX_POD_FEEDS];
-static lv_obj_t *feed_lbls[MAX_POD_FEEDS];
+static lv_obj_t *feed_clips[FEED_PAGE_SIZE];
+static lv_obj_t *feed_lbls[FEED_PAGE_SIZE];
 static unsigned int feed_vscroll_count;
 static lv_obj_t *ep_clips[EP_PAGE_SIZE];
 static lv_obj_t *ep_lbls[EP_PAGE_SIZE];
 static unsigned int ep_vscroll_count;
+static lv_obj_t *pl_clips[PL_PAGE_SIZE];
+static lv_obj_t *pl_lbls[PL_PAGE_SIZE];
+static unsigned int pl_vscroll_count;
 static lv_obj_t *vscroll_dirty_list;
 static uint32_t vscroll_dirty_at;
 static bool vscroll_dirty;
 
 /* List widgets */
+static lv_obj_t *feeds_title_lbl;
 static lv_obj_t *feeds_list;
+static lv_obj_t *feeds_pager_bar;
+static lv_obj_t *feeds_prev_btn;
+static lv_obj_t *feeds_next_btn;
+static lv_obj_t *feeds_page_lbl;
 static lv_obj_t *eps_title_lbl;
 static lv_obj_t *eps_list;
 static lv_obj_t *eps_batch_lbl;
@@ -109,6 +187,13 @@ static lv_obj_t *eps_page_lbl;
 static lv_obj_t *eps_batch_bar;
 static lv_obj_t *eps_batch_prev_btn;
 static lv_obj_t *eps_batch_next_btn;
+static lv_obj_t *pl_title_lbl;
+static lv_obj_t *pl_clear_lbl;
+static lv_obj_t *playlist_list;
+static lv_obj_t *pl_pager_bar;
+static lv_obj_t *pl_prev_btn;
+static lv_obj_t *pl_next_btn;
+static lv_obj_t *pl_page_lbl;
 static lv_obj_t *rcats_list;
 static lv_obj_t *rst_title_lbl;
 static lv_obj_t *rst_list;
@@ -154,13 +239,28 @@ static bool vol_popup_dragging;
 
 /* Navigation state */
 static unsigned int cur_feed_idx;
+static unsigned int cur_feed_page;
+static bool feed_long_pressed;
+static bool feed_dragging;
+static bool feed_drag_moved;
+static unsigned int feed_drag_orig_idx;
+static unsigned int feed_drag_cur_idx;
+static lv_obj_t *feed_drag_row;
+static lv_coord_t feed_drag_start_y;
+static uint32_t feed_drag_last_scroll_ms;
+static int feed_drag_page_drop;
+static char pending_unsub_feed_url[512];
 static unsigned int cur_ep_page;
+static unsigned int cur_pl_page;
 static bool batch_mode;
 static bool batch_sel[MAX_POD_EPS];
 static unsigned int cur_rcat_idx;
 static unsigned int cur_rst_page;
 static unsigned int cur_dl_page;
 static unsigned int last_ep_ver;
+static unsigned int last_playlist_ver;
+static bool last_pl_active;
+static unsigned int last_pl_cur_idx;
 static unsigned int last_radio_ver;
 static unsigned int last_dl_ver;
 static unsigned int last_dlst_ver;
@@ -246,6 +346,12 @@ static void setup_vscroll_label(lv_obj_t *clip, lv_obj_t *lbl,
         return;
     lv_anim_del(lbl, vscroll_anim_cb);
 
+    lv_obj_t *scr = lv_obj_get_screen(clip);
+    if (scr)
+        lv_obj_update_layout(scr);
+    else
+        lv_obj_update_layout(clip);
+
     lv_coord_t cw = lv_obj_get_width(clip);
     lv_coord_t ch = lv_obj_get_height(clip);
     if (cw < 32 || ch < 12)
@@ -255,8 +361,14 @@ static void setup_vscroll_label(lv_obj_t *clip, lv_obj_t *lbl,
     lv_obj_set_height(lbl, LV_SIZE_CONTENT);
     lv_obj_update_layout(clip);
 
+    const lv_font_t *fnt = lv_obj_get_style_text_font(lbl, LV_PART_MAIN);
+    lv_coord_t lh = fnt ? lv_font_get_line_height(fnt) : 16;
+    lv_coord_t min_overflow = lh / 3;
+    if (min_overflow < 6)
+        min_overflow = 6;
+
     lv_coord_t th = lv_obj_get_height(lbl);
-    if (th <= ch + 2) {
+    if (th <= ch + min_overflow) {
         lv_obj_align(lbl, static_align, 0, 0);
         return;
     }
@@ -291,6 +403,9 @@ static void vscroll_stop_all(lv_obj_t *list)
     } else if (list == eps_list) {
         lbls = ep_lbls;
         count = ep_vscroll_count;
+    } else if (list == playlist_list) {
+        lbls = pl_lbls;
+        count = pl_vscroll_count;
     } else {
         return;
     }
@@ -304,6 +419,7 @@ static void stop_all_vscrolls(void)
 {
     vscroll_stop_all(feeds_list);
     vscroll_stop_all(eps_list);
+    vscroll_stop_all(playlist_list);
     if (np_title_lbl)
         lv_anim_del(np_title_lbl, vscroll_anim_cb);
     vscroll_dirty = false;
@@ -323,6 +439,10 @@ static void list_vscroll_refresh(lv_obj_t *list)
         clips = ep_clips;
         lbls = ep_lbls;
         count = ep_vscroll_count;
+    } else if (list == playlist_list) {
+        clips = pl_clips;
+        lbls = pl_lbls;
+        count = pl_vscroll_count;
     } else {
         return;
     }
@@ -673,6 +793,8 @@ static void read_fw_version(char *buf, size_t sz)
 static void render_feeds(void);
 static void render_eps_ex(bool keep_scroll);
 static void render_eps(void);
+static void render_playlist_ex(bool keep_scroll);
+static void render_playlist(void);
 static void render_rcats(void);
 static void render_rstations(void);
 static void render_downloads(void);
@@ -712,8 +834,14 @@ static void open_nowplaying(lv_obj_t *from)
     arc_dragging = false;
     arc_value_changed = false;
     last_np_title[0] = '\0';
-    update_nowplaying();
     lv_scr_load(scr_np);
+    lv_obj_update_layout(scr_np);
+    update_nowplaying();
+}
+
+void ui_open_nowplaying_from(lv_obj_t *from)
+{
+    open_nowplaying(from);
 }
 
 /* --- Global Ring Volume HUD --- */
@@ -962,8 +1090,30 @@ void ui_on_wireless_event(bool is_bt, const char *tag, const char *rest)
         update_home();
 }
 
+static void feed_drag_reset_visuals(void)
+{
+    feed_dragging = false;
+    feed_drag_moved = false;
+    feed_drag_row = NULL;
+    feed_drag_page_drop = 0;
+    if (feeds_list)
+        lv_obj_add_flag(feeds_list, LV_OBJ_FLAG_SCROLLABLE);
+    if (feeds_title_lbl) {
+        set_label_if_changed(feeds_title_lbl, "播客订阅");
+        lv_obj_set_style_text_color(feeds_title_lbl, COL_TEXT, 0);
+    }
+    if (feeds_prev_btn) {
+        lv_obj_set_style_border_width(feeds_prev_btn, 1, 0);
+        lv_obj_set_style_border_color(feeds_prev_btn, COL_BORDER, 0);
+    }
+    if (feeds_next_btn) {
+        lv_obj_set_style_border_width(feeds_next_btn, 1, 0);
+        lv_obj_set_style_border_color(feeds_next_btn, COL_BORDER, 0);
+    }
+}
+
 /* --- Navigation callbacks --- */
-static void go_home(lv_event_t *e) { (void)e; stop_all_vscrolls(); update_home(); lv_scr_load(scr_home); }
+static void go_home(lv_event_t *e) { (void)e; feed_drag_reset_visuals(); stop_all_vscrolls(); update_home(); lv_scr_load(scr_home); }
 static void go_feeds(lv_event_t *e)
 {
     (void)e;
@@ -1013,7 +1163,10 @@ static void np_back(lv_event_t *e)
         list_vscroll_refresh(feeds_list);
     else if (dst == scr_eps)
         list_vscroll_refresh(eps_list);
-    else if (dst == scr_home)
+    else if (dst == scr_playlist) {
+        render_playlist_ex(true);
+        list_vscroll_refresh(playlist_list);
+    } else if (dst == scr_home)
         update_home();
 }
 static void exit_clicked(lv_event_t *e) { (void)e; app_request_exit(); }
@@ -1050,6 +1203,8 @@ static void home_bt_clicked(lv_event_t *e)
 static void swipe_to_home(lv_event_t *e)
 {
     (void)e;
+    if (feed_dragging)
+        return;
     if (lv_indev_get_gesture_dir(lv_indev_get_act()) != LV_DIR_RIGHT)
         return;
     lv_indev_wait_release(lv_indev_get_act());
@@ -1090,8 +1245,251 @@ static void feeds_refresh(lv_event_t *e)
     show_info_modal("刷新播客", "已向后台发送刷新订阅请求，请稍候...");
 }
 
+static void go_discover(lv_event_t *e)
+{
+    (void)e;
+    stop_all_vscrolls();
+    discover_ui_open(scr_feeds);
+}
+
+static void feed_prev_page(lv_event_t *e)
+{
+    (void)e;
+    if (cur_feed_page > 0U) {
+        --cur_feed_page;
+        render_feeds();
+    }
+}
+
+static void feed_next_page(lv_event_t *e)
+{
+    (void)e;
+    unsigned int n = backend_feed_count();
+    unsigned int total_pages = n > 0U ? (n + FEED_PAGE_SIZE - 1U) / FEED_PAGE_SIZE : 1U;
+    if (cur_feed_page + 1U < total_pages) {
+        ++cur_feed_page;
+        render_feeds();
+    }
+}
+
+static void confirm_unsub_feed_cb(lv_event_t *e)
+{
+    lv_obj_t *m = lv_event_get_current_target(e);
+    uint16_t sel = lv_msgbox_get_active_btn(m);
+    if (sel == LV_BTNMATRIX_BTN_NONE)
+        return;
+    lv_msgbox_close_async(m);
+    if (sel == 1 && pending_unsub_feed_url[0]) {
+        (void)backend_request_unsubscribe_podcast(pending_unsub_feed_url);
+        pending_unsub_feed_url[0] = '\0';
+        last_ep_ver = backend_episodes_version();
+        render_feeds();
+    }
+}
+
+static void open_unsub_feed_modal(unsigned int idx)
+{
+    const pod_feed_t *f = backend_get_feed(idx);
+    if (!f)
+        return;
+    snprintf(pending_unsub_feed_url, sizeof(pending_unsub_feed_url), "%s", f->url);
+    static const char *btns[] = {"取消", "退订", ""};
+    lv_obj_t *m = lv_msgbox_create(NULL, "取消订阅", f->title, btns, false);
+    style_modal(m);
+    lv_obj_add_event_cb(m, confirm_unsub_feed_cb, LV_EVENT_VALUE_CHANGED, NULL);
+}
+
+static void feed_long_press(lv_event_t *e)
+{
+    lv_obj_t *row = lv_event_get_current_target(e);
+    uintptr_t idx = (uintptr_t)lv_event_get_user_data(e);
+    const pod_feed_t *f = backend_get_feed((unsigned int)idx);
+    if (!f || !row || !feeds_list)
+        return;
+    feed_long_pressed = true;
+    feed_dragging = true;
+    feed_drag_moved = false;
+    feed_drag_orig_idx = (unsigned int)idx;
+    feed_drag_cur_idx = (unsigned int)idx;
+    feed_drag_row = row;
+    feed_drag_page_drop = 0;
+    feed_drag_last_scroll_ms = mono_ms();
+    lv_point_t pt = {0, 0};
+    lv_indev_t *indev = lv_indev_get_act();
+    if (indev)
+        lv_indev_get_point(indev, &pt);
+    feed_drag_start_y = pt.y;
+
+    vscroll_stop_all(feeds_list);
+    lv_obj_clear_flag(feeds_list, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_set_style_bg_color(row, lv_color_hex(0x2D261C), 0);
+    lv_obj_set_style_border_width(row, 2, 0);
+    lv_obj_set_style_border_color(row, COL_ACCENT, 0);
+    lv_obj_t *cnt_lbl = lv_obj_get_child(row, 1);
+    if (cnt_lbl) {
+        lv_label_set_text(cnt_lbl, "拖动");
+        lv_obj_set_style_text_color(cnt_lbl, COL_ACCENT, 0);
+    }
+    if (feeds_title_lbl) {
+        set_label_if_changed(feeds_title_lbl, "拖动排序");
+        lv_obj_set_style_text_color(feeds_title_lbl, COL_ACCENT, 0);
+    }
+}
+
+static void feed_drag_pressing(lv_event_t *e)
+{
+    lv_obj_t *row = lv_event_get_current_target(e);
+    if (!feed_dragging || row != feed_drag_row || !feeds_list)
+        return;
+    lv_indev_t *indev = lv_indev_get_act();
+    if (!indev)
+        return;
+    lv_point_t pt;
+    lv_indev_get_point(indev, &pt);
+
+    if (!feed_drag_moved && abs((int)pt.y - (int)feed_drag_start_y) >= 16)
+        feed_drag_moved = true;
+
+    unsigned int n = backend_feed_count();
+    unsigned int total_pages = n > 0U ? (n + FEED_PAGE_SIZE - 1U) / FEED_PAGE_SIZE : 1U;
+    if (feeds_pager_bar && !lv_obj_has_flag(feeds_pager_bar, LV_OBJ_FLAG_HIDDEN)) {
+        lv_area_t pa;
+        lv_obj_get_coords(feeds_pager_bar, &pa);
+        if (pt.y >= pa.y1 - 8) {
+            if (pt.x < 180 && cur_feed_page > 0U) {
+                feed_drag_page_drop = -1;
+                feed_drag_moved = true;
+                lv_obj_set_style_border_width(feeds_prev_btn, 2, 0);
+                lv_obj_set_style_border_color(feeds_prev_btn, COL_ACCENT, 0);
+                lv_obj_set_style_border_width(feeds_next_btn, 1, 0);
+                lv_obj_set_style_border_color(feeds_next_btn, COL_BORDER, 0);
+                return;
+            } else if (pt.x >= 180 && cur_feed_page + 1U < total_pages) {
+                feed_drag_page_drop = 1;
+                feed_drag_moved = true;
+                lv_obj_set_style_border_width(feeds_next_btn, 2, 0);
+                lv_obj_set_style_border_color(feeds_next_btn, COL_ACCENT, 0);
+                lv_obj_set_style_border_width(feeds_prev_btn, 1, 0);
+                lv_obj_set_style_border_color(feeds_prev_btn, COL_BORDER, 0);
+                return;
+            }
+        }
+        if (feed_drag_page_drop != 0) {
+            feed_drag_page_drop = 0;
+            lv_obj_set_style_border_width(feeds_prev_btn, 1, 0);
+            lv_obj_set_style_border_color(feeds_prev_btn, COL_BORDER, 0);
+            lv_obj_set_style_border_width(feeds_next_btn, 1, 0);
+            lv_obj_set_style_border_color(feeds_next_btn, COL_BORDER, 0);
+        }
+    }
+
+    uint32_t now = mono_ms();
+    if ((uint32_t)(now - feed_drag_last_scroll_ms) >= 50U) {
+        lv_area_t la;
+        lv_obj_get_coords(feeds_list, &la);
+        lv_coord_t sy = lv_obj_get_scroll_y(feeds_list);
+        if (pt.y < la.y1 + 28 && sy > 0) {
+            lv_coord_t next_y = sy > 14 ? sy - 14 : 0;
+            lv_obj_scroll_to_y(feeds_list, next_y, LV_ANIM_OFF);
+            feed_drag_last_scroll_ms = now;
+            ui_curved_list_refresh(feeds_list);
+        } else if (pt.y > la.y2 - 28) {
+            lv_coord_t sb = lv_obj_get_scroll_bottom(feeds_list);
+            if (sb > 0) {
+                lv_coord_t step = sb < 14 ? sb : 14;
+                lv_obj_scroll_to_y(feeds_list, sy + step, LV_ANIM_OFF);
+                feed_drag_last_scroll_ms = now;
+                ui_curved_list_refresh(feeds_list);
+            }
+        }
+    }
+
+    /* Child 0 of feeds_list is the top action row; feed rows are 1..row_cnt */
+    uint32_t total_children = lv_obj_get_child_cnt(feeds_list);
+    if (total_children <= 2U)
+        return;
+    unsigned int page_start = cur_feed_page * FEED_PAGE_SIZE;
+    int32_t row_cnt = (int32_t)(total_children - 1U);
+    if (feed_drag_cur_idx < page_start)
+        return;
+
+    for (int step = 0; step < (int)FEED_PAGE_SIZE; ++step) {
+        int32_t cur_child = (int32_t)(feed_drag_cur_idx - page_start) + 1;
+        bool swapped = false;
+        if (cur_child > 1) {
+            lv_obj_t *above = lv_obj_get_child(feeds_list, cur_child - 1);
+            if (above) {
+                lv_area_t na;
+                lv_obj_get_coords(above, &na);
+                if (pt.y < (na.y1 + na.y2) / 2) {
+                    lv_obj_move_to_index(feed_drag_row, cur_child - 1);
+                    --feed_drag_cur_idx;
+                    feed_drag_moved = true;
+                    swapped = true;
+                }
+            }
+        }
+        if (!swapped && cur_child < row_cnt) {
+            lv_obj_t *below = lv_obj_get_child(feeds_list, cur_child + 1);
+            if (below) {
+                lv_area_t nb;
+                lv_obj_get_coords(below, &nb);
+                if (pt.y > (nb.y1 + nb.y2) / 2) {
+                    lv_obj_move_to_index(feed_drag_row, cur_child + 1);
+                    ++feed_drag_cur_idx;
+                    feed_drag_moved = true;
+                    swapped = true;
+                }
+            }
+        }
+        if (!swapped)
+            break;
+        lv_obj_update_layout(feeds_list);
+        ui_curved_list_refresh(feeds_list);
+    }
+}
+
+static void feed_drag_end(lv_event_t *e)
+{
+    lv_obj_t *row = lv_event_get_current_target(e);
+    if (!feed_dragging || row != feed_drag_row)
+        return;
+    unsigned int orig = feed_drag_orig_idx;
+    unsigned int cur = feed_drag_cur_idx;
+    bool moved = feed_drag_moved;
+    int page_drop = feed_drag_page_drop;
+    feed_drag_reset_visuals();
+
+    unsigned int target_idx = cur;
+    if (page_drop == -1 && cur_feed_page > 0U) {
+        target_idx = cur_feed_page * FEED_PAGE_SIZE - 1U;
+        --cur_feed_page;
+    } else if (page_drop == 1) {
+        unsigned int n = backend_feed_count();
+        unsigned int next_start = (cur_feed_page + 1U) * FEED_PAGE_SIZE;
+        target_idx = (next_start < n) ? next_start : (n > 0U ? n - 1U : 0U);
+        ++cur_feed_page;
+    }
+
+    if (target_idx != orig) {
+        (void)backend_request_reorder_podcast(orig, target_idx);
+        last_ep_ver = backend_episodes_version();
+        render_feeds();
+    } else if (!moved) {
+        render_feeds();
+        open_unsub_feed_modal(orig);
+    } else {
+        render_feeds();
+    }
+}
+
 static void feed_clicked(lv_event_t *e)
 {
+    if (feed_long_pressed) {
+        feed_long_pressed = false;
+        return;
+    }
     stop_all_vscrolls();
     uintptr_t idx = (uintptr_t)lv_event_get_user_data(e);
     cur_feed_idx = (unsigned int)idx;
@@ -1200,14 +1598,127 @@ static void ep_play_clicked(lv_event_t *e)
     open_nowplaying(scr_eps);
 }
 
-static void ep_dl_clicked(lv_event_t *e)
+static void go_playlist(lv_event_t *e)
+{
+    (void)e;
+    stop_all_vscrolls();
+    cur_pl_page = 0;
+    render_playlist();
+    lv_scr_load(scr_playlist);
+    lv_obj_update_layout(playlist_list);
+    ui_curved_list_refresh(playlist_list);
+    list_vscroll_refresh(playlist_list);
+}
+
+static void pl_prev_page(lv_event_t *e)
+{
+    (void)e;
+    if (cur_pl_page > 0) {
+        --cur_pl_page;
+        render_playlist();
+    }
+}
+
+static void pl_next_page(lv_event_t *e)
+{
+    (void)e;
+    unsigned int total = backend_playlist_count();
+    unsigned int total_pages = total > 0 ? (total + PL_PAGE_SIZE - 1U) / PL_PAGE_SIZE : 1U;
+    if (cur_pl_page + 1U < total_pages) {
+        ++cur_pl_page;
+        render_playlist();
+    }
+}
+
+static void playlist_play_clicked(lv_event_t *e)
+{
+    uintptr_t idx = (uintptr_t)lv_event_get_user_data(e);
+    if (idx >= backend_playlist_count())
+        return;
+    backend_play_from_playlist((unsigned int)idx);
+    last_pl_active = backend_is_playlist_loop_active();
+    last_pl_cur_idx = backend_playlist_current_index();
+    open_nowplaying(scr_playlist);
+}
+
+static void playlist_remove_clicked(lv_event_t *e)
+{
+    uintptr_t idx = (uintptr_t)lv_event_get_user_data(e);
+    const playlist_item_t *it = backend_get_playlist_item((unsigned int)idx);
+    if (!it)
+        return;
+    char feed[64];
+    char title[160];
+    char url[512];
+    snprintf(feed, sizeof(feed), "%s", it->feed);
+    snprintf(title, sizeof(title), "%s", it->title);
+    snprintf(url, sizeof(url), "%s", it->url);
+    (void)backend_request_remove_playlist_item(feed, title, url);
+    last_playlist_ver = backend_playlist_version();
+    last_ep_ver = backend_episodes_version();
+    last_pl_active = backend_is_playlist_loop_active();
+    last_pl_cur_idx = backend_playlist_current_index();
+    render_playlist_ex(true);
+}
+
+static void confirm_clear_playlist_cb(lv_event_t *e)
+{
+    lv_obj_t *m = lv_event_get_current_target(e);
+    uint16_t sel = lv_msgbox_get_active_btn(m);
+    if (sel == LV_BTNMATRIX_BTN_NONE)
+        return;
+    lv_msgbox_close_async(m);
+    if (sel == 1) {
+        (void)backend_request_clear_playlist();
+        last_playlist_ver = backend_playlist_version();
+        last_ep_ver = backend_episodes_version();
+        last_pl_active = backend_is_playlist_loop_active();
+        last_pl_cur_idx = backend_playlist_current_index();
+        cur_pl_page = 0;
+        render_playlist();
+    }
+}
+
+static void playlist_clear_clicked(lv_event_t *e)
+{
+    (void)e;
+    if (backend_playlist_count() == 0)
+        return;
+    static const char *btns[] = {"取消", "清空", ""};
+    lv_obj_t *m = lv_msgbox_create(NULL, "清空播放列表", "确定清空所有待播节目？", btns, false);
+    style_modal(m);
+    lv_obj_add_event_cb(m, confirm_clear_playlist_cb, LV_EVENT_VALUE_CHANGED, NULL);
+}
+
+static void ep_playlist_clicked(lv_event_t *e)
 {
     uintptr_t idx = (uintptr_t)lv_event_get_user_data(e);
     const pod_feed_t *f = backend_get_feed(cur_feed_idx);
     if (!f || idx >= f->ep_count)
         return;
-    backend_request_download(f->title, f->eps[idx].title, f->eps[idx].url);
-    show_info_modal("离线下载", "已加入下载队列，可在“下载任务”查看进度");
+    const pod_ep_t *ep = &f->eps[idx];
+    char feed[64];
+    char title[160];
+    char url[512];
+    int dur_sec = ep->duration_sec;
+    snprintf(feed, sizeof(feed), "%s", f->title);
+    snprintf(title, sizeof(title), "%s", ep->title);
+    snprintf(url, sizeof(url), "%s", ep->url);
+
+    bool added = backend_request_toggle_playlist(feed, title, url, dur_sec);
+    last_ep_ver = backend_episodes_version();
+    last_playlist_ver = backend_playlist_version();
+
+    lv_obj_t *pl_b = lv_event_get_current_target(e);
+    if (pl_b) {
+        lv_obj_set_style_bg_color(pl_b, added ? lv_color_hex(0x2F261A) : lv_color_hex(0x283246), 0);
+        lv_obj_set_style_border_color(pl_b, added ? COL_ACCENT : COL_BORDER, 0);
+        lv_obj_t *ico = lv_obj_get_child(pl_b, 0);
+        if (ico) {
+            lv_label_set_text(ico, added ? LV_SYMBOL_OK : LV_SYMBOL_PLUS);
+            lv_obj_set_style_text_color(ico, added ? COL_ACCENT : COL_TEXT, 0);
+        }
+    }
 }
 
 static void eps_toggle_batch(lv_event_t *e)
@@ -1229,14 +1740,14 @@ static void eps_batch_download(lv_event_t *e)
         if (batch_sel[i])
             ++selected_count;
     if (selected_count == 0) {
-        show_info_modal("批量下载", "请先勾选需要下载的单集");
+        show_info_modal("下载", "请先勾选需要下载的单集");
         return;
     }
     backend_request_download_batch(f->title, f->eps, batch_sel, f->ep_count);
     batch_mode = false;
     memset(batch_sel, 0, sizeof(batch_sel));
     render_eps();
-    show_info_modal("批量下载", "已将选中单集加入下载队列");
+    show_info_modal("下载", "已将选中单集加入下载队列");
 }
 
 static void rcat_clicked(lv_event_t *e)
@@ -1261,6 +1772,21 @@ static void rstation_clicked(lv_event_t *e)
     player_set_connecting_hint("radio", st->name, c->name);
     backend_request_play("radio", st->name, st->url, c->name);
     open_nowplaying(scr_rstations);
+}
+
+static void rstation_fav_clicked(lv_event_t *e)
+{
+    uintptr_t idx = (uintptr_t)lv_event_get_user_data(e);
+    const radio_cat_t *c = backend_get_radio_cat(cur_rcat_idx);
+    if (!c || idx >= c->station_count)
+        return;
+    char cat_name[48];
+    char st_url[512];
+    snprintf(cat_name, sizeof(cat_name), "%s", c->name);
+    snprintf(st_url, sizeof(st_url), "%s", c->stations[idx].url);
+    (void)backend_request_toggle_radio_favorite(cat_name, st_url);
+    last_radio_ver = backend_radios_version();
+    render_rstations();
 }
 
 static void dl_play_clicked(lv_event_t *e)
@@ -1349,7 +1875,7 @@ static void dlst_del_clicked(lv_event_t *e)
 
 /* --- Now playing callbacks --- */
 static void np_play_toggle(lv_event_t *e) { (void)e; player_toggle_pause(); update_nowplaying(); }
-static void np_stop_click(lv_event_t *e) { (void)e; player_request_stop(); update_nowplaying(); }
+static void np_stop_click(lv_event_t *e) { (void)e; backend_stop_playlist_loop(); player_request_stop(); update_nowplaying(); }
 static void np_rew_click(lv_event_t *e) { (void)e; player_seek_relative(-15); update_nowplaying(); }
 static void np_fwd_click(lv_event_t *e) { (void)e; player_seek_relative(30); update_nowplaying(); }
 
@@ -1410,7 +1936,6 @@ static void np_arc_event(lv_event_t *e)
             }
         } else if (did_change) {
             int val = np_arc_to_sec(lv_arc_get_value(np_arc));
-            app_logf("ui", "Arc seek target=%ds", val);
             player_request_seek(val);
         }
     } else if (code == LV_EVENT_PRESS_LOST) {
@@ -1621,6 +2146,20 @@ static void update_settings_labels(void)
     }
 }
 
+static void set_single_line_label(lv_obj_t *lbl, const char *txt)
+{
+    char buf[256];
+    size_t j = 0;
+    if (txt) {
+        for (size_t i = 0; txt[i] && j + 1 < sizeof(buf); ++i) {
+            char c = txt[i];
+            buf[j++] = (c == '\r' || c == '\n') ? ' ' : c;
+        }
+    }
+    buf[j] = '\0';
+    set_label_if_changed(lbl, buf);
+}
+
 static void update_home(void)
 {
     if (!scr_home)
@@ -1642,9 +2181,9 @@ static void update_home(void)
         bt_toast_text[0] = '\0';
 
     if (active) {
-        set_label_if_changed(home_np_title, snap.title);
+        set_single_line_label(home_np_title, snap.title);
         if (toast_active) {
-            set_label_if_changed(home_np_sub, bt_toast_text);
+            set_single_line_label(home_np_sub, bt_toast_text);
             lv_obj_set_style_text_color(home_np_sub, bt_conn ? COL_BT_BLUE : COL_ACCENT, 0);
         } else {
             const char *st = snap.state == PLAYER_PLAYING ? "播放中" :
@@ -1656,7 +2195,7 @@ static void update_home(void)
                 snprintf(sub_buf, sizeof(sub_buf), "%s · %s", st, snap.subtitle);
             else
                 snprintf(sub_buf, sizeof(sub_buf), "%s", st);
-            set_label_if_changed(home_np_sub, sub_buf);
+            set_single_line_label(home_np_sub, sub_buf);
             lv_obj_set_style_text_color(home_np_sub, COL_ACCENT, 0);
         }
         if (home_disc_dot) {
@@ -1666,13 +2205,13 @@ static void update_home(void)
         }
     } else {
         if (app.audio_enabled && !app.audio) {
-            set_label_if_changed(home_np_title, "正在初始化音频...");
-            set_label_if_changed(home_np_sub, toast_active ? bt_toast_text : "请稍候");
+            set_single_line_label(home_np_title, "正在初始化音频...");
+            set_single_line_label(home_np_sub, toast_active ? bt_toast_text : "请稍候");
             lv_obj_set_style_text_color(home_np_sub, toast_active && bt_conn ? COL_BT_BLUE : COL_ACCENT, 0);
         } else {
-            set_label_if_changed(home_np_title, "播客收音机");
+            set_single_line_label(home_np_title, "播客收音机");
             if (toast_active) {
-                set_label_if_changed(home_np_sub, bt_toast_text);
+                set_single_line_label(home_np_sub, bt_toast_text);
                 lv_obj_set_style_text_color(home_np_sub, bt_conn ? COL_BT_BLUE : COL_ACCENT, 0);
             } else {
                 char net_buf[96];
@@ -1684,7 +2223,7 @@ static void update_home(void)
                     snprintf(net_buf, sizeof(net_buf), "Wi-Fi 未连接");
                 else
                     snprintf(net_buf, sizeof(net_buf), "Wi-Fi 连接中...");
-                set_label_if_changed(home_np_sub, net_buf);
+                set_single_line_label(home_np_sub, net_buf);
                 lv_obj_set_style_text_color(home_np_sub, COL_ACCENT, 0);
             }
         }
@@ -1738,7 +2277,9 @@ static void update_nowplaying(void)
         lv_obj_set_style_bg_color(np_badge_pill, is_bt ? lv_color_hex(0x182A44) : lv_color_hex(0x2E2417), 0);
         lv_obj_set_style_border_color(np_badge_pill, vol_col, 0);
     } else {
-        if (snap.bt_active)
+        if (is_pod && backend_is_playlist_loop_active())
+            set_label_if_changed(np_badge_lbl, snap.bt_active ? "列表循环 · 蓝牙" : "列表循环 · 本机");
+        else if (snap.bt_active)
             set_label_if_changed(np_badge_lbl, is_pod ? "播客 · 蓝牙" : "电台 · 蓝牙");
         else
             set_label_if_changed(np_badge_lbl, is_pod ? "播客 · 本机" : "电台 · 本机");
@@ -1872,6 +2413,7 @@ static void update_nowplaying(void)
 
 static void render_feeds(void)
 {
+    feed_drag_reset_visuals();
     feed_vscroll_count = 0;
     if (vscroll_dirty_list == feeds_list) {
         vscroll_dirty = false;
@@ -1879,20 +2421,112 @@ static void render_feeds(void)
     }
     lv_obj_clean(feeds_list);
     lv_obj_scroll_to_y(feeds_list, 0, LV_ANIM_OFF);
+
+    /* Top dual-pill action row: Playlist | Discover */
+    {
+        lv_obj_t *act_row = lv_obj_create(feeds_list);
+        lv_obj_clear_flag(act_row, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_size(act_row, 296, 48);
+        lv_obj_set_style_bg_opa(act_row, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_border_width(act_row, 0, 0);
+        lv_obj_set_style_pad_all(act_row, 0, 0);
+        lv_obj_set_style_pad_column(act_row, 8, 0);
+        lv_obj_set_flex_flow(act_row, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(act_row, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+        lv_obj_t *pl_btn = lv_btn_create(act_row);
+        lv_obj_set_size(pl_btn, 144, 46);
+        lv_obj_set_style_bg_color(pl_btn, lv_color_hex(0x231E17), 0);
+        lv_obj_set_style_border_width(pl_btn, 1, 0);
+        lv_obj_set_style_border_color(pl_btn, lv_color_hex(0x6B4F28), 0);
+        lv_obj_set_style_radius(pl_btn, 18, 0);
+        lv_obj_set_style_shadow_width(pl_btn, 0, 0);
+        lv_obj_set_style_pad_hor(pl_btn, 10, 0);
+        lv_obj_set_style_pad_column(pl_btn, 5, 0);
+        lv_obj_set_flex_flow(pl_btn, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(pl_btn, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_add_event_cb(pl_btn, go_playlist, LV_EVENT_CLICKED, NULL);
+
+        lv_obj_t *ico = lv_label_create(pl_btn);
+        lv_obj_add_flag(ico, LV_OBJ_FLAG_EVENT_BUBBLE);
+        lv_label_set_text(ico, LV_SYMBOL_LIST);
+        lv_obj_set_style_text_font(ico, &lv_font_montserrat_14, 0);
+        lv_obj_set_style_text_color(ico, COL_ACCENT, 0);
+
+        lv_obj_t *pt = lv_label_create(pl_btn);
+        lv_obj_add_flag(pt, LV_OBJ_FLAG_EVENT_BUBBLE);
+        lv_obj_set_style_text_font(pt, font_sm, 0);
+        lv_obj_set_style_text_color(pt, COL_TEXT, 0);
+        lv_label_set_text_fmt(pt, "列表 %u", backend_playlist_count());
+
+        lv_obj_t *disc_btn = lv_btn_create(act_row);
+        lv_obj_set_size(disc_btn, 144, 46);
+        lv_obj_set_style_bg_color(disc_btn, lv_color_hex(0x231E17), 0);
+        lv_obj_set_style_border_width(disc_btn, 1, 0);
+        lv_obj_set_style_border_color(disc_btn, COL_ACCENT, 0);
+        lv_obj_set_style_radius(disc_btn, 18, 0);
+        lv_obj_set_style_shadow_width(disc_btn, 0, 0);
+        lv_obj_set_style_pad_hor(disc_btn, 10, 0);
+        lv_obj_set_style_pad_column(disc_btn, 5, 0);
+        lv_obj_set_flex_flow(disc_btn, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(disc_btn, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_add_event_cb(disc_btn, go_discover, LV_EVENT_CLICKED, NULL);
+
+        lv_obj_t *dico = lv_label_create(disc_btn);
+        lv_obj_add_flag(dico, LV_OBJ_FLAG_EVENT_BUBBLE);
+        lv_label_set_text(dico, LV_SYMBOL_PLUS);
+        lv_obj_set_style_text_font(dico, &lv_font_montserrat_14, 0);
+        lv_obj_set_style_text_color(dico, COL_ACCENT, 0);
+
+        lv_obj_t *dt = lv_label_create(disc_btn);
+        lv_obj_add_flag(dt, LV_OBJ_FLAG_EVENT_BUBBLE);
+        lv_obj_set_style_text_font(dt, font_sm, 0);
+        lv_obj_set_style_text_color(dt, COL_ACCENT, 0);
+        lv_label_set_text(dt, "发现播客");
+    }
+
     unsigned int n = backend_feed_count();
     if (n == 0) {
+        if (feeds_pager_bar)
+            lv_obj_add_flag(feeds_pager_bar, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_height(feeds_list, 264);
+        lv_obj_set_style_pad_bottom(feeds_list, 44, 0);
         lv_obj_t *l = lv_label_create(feeds_list);
-        lv_label_set_text(l, "暂无播客订阅\n联网后将自动加载");
+        lv_label_set_text(l, "暂无播客订阅\n点击「发现播客」在线搜索");
         lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
         lv_obj_set_style_text_font(l, font_sm, 0);
         lv_obj_set_style_text_color(l, COL_MUTED, 0);
+        lv_obj_update_layout(feeds_list);
+        ui_curved_list_refresh(feeds_list);
         return;
+    }
+
+    unsigned int total_pages = (n + FEED_PAGE_SIZE - 1U) / FEED_PAGE_SIZE;
+    if (cur_feed_page >= total_pages)
+        cur_feed_page = total_pages - 1U;
+    unsigned int start = cur_feed_page * FEED_PAGE_SIZE;
+    unsigned int end = start + FEED_PAGE_SIZE;
+    if (end > n)
+        end = n;
+
+    if (total_pages > 1U && feeds_pager_bar) {
+        lv_obj_set_height(feeds_list, 206);
+        lv_obj_set_style_pad_bottom(feeds_list, 10, 0);
+        lv_obj_clear_flag(feeds_pager_bar, LV_OBJ_FLAG_HIDDEN);
+        lv_label_set_text_fmt(feeds_page_lbl, "%u/%u", cur_feed_page + 1U, total_pages);
+        set_btn_enabled(feeds_prev_btn, cur_feed_page > 0U);
+        set_btn_enabled(feeds_next_btn, cur_feed_page + 1U < total_pages);
+    } else {
+        if (feeds_pager_bar)
+            lv_obj_add_flag(feeds_pager_bar, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_height(feeds_list, 264);
+        lv_obj_set_style_pad_bottom(feeds_list, 44, 0);
     }
 
     lv_coord_t feed_clip_h = 2 * lv_font_get_line_height(font_md) + 2;
     lv_coord_t feed_row_h = feed_clip_h + 12;
 
-    for (unsigned int i = 0; i < n; ++i) {
+    for (unsigned int i = start; i < end; ++i) {
         const pod_feed_t *f = backend_get_feed(i);
         lv_obj_t *row = lv_btn_create(feeds_list);
         lv_obj_set_size(row, 296, feed_row_h);
@@ -1907,6 +2541,10 @@ static void render_feeds(void)
         lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
         lv_obj_set_flex_align(row, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
         lv_obj_add_event_cb(row, feed_clicked, LV_EVENT_CLICKED, (void *)(uintptr_t)i);
+        lv_obj_add_event_cb(row, feed_long_press, LV_EVENT_LONG_PRESSED, (void *)(uintptr_t)i);
+        lv_obj_add_event_cb(row, feed_drag_pressing, LV_EVENT_PRESSING, (void *)(uintptr_t)i);
+        lv_obj_add_event_cb(row, feed_drag_end, LV_EVENT_RELEASED, (void *)(uintptr_t)i);
+        lv_obj_add_event_cb(row, feed_drag_end, LV_EVENT_PRESS_LOST, (void *)(uintptr_t)i);
 
         lv_obj_t *clip = lv_obj_create(row);
         lv_obj_clear_flag(clip, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
@@ -1924,7 +2562,7 @@ static void render_feeds(void)
         lv_obj_set_style_text_line_space(t, 1, 0);
         lv_obj_set_style_text_color(t, COL_TEXT, 0);
         lv_label_set_text(t, f->title);
-        if (feed_vscroll_count < MAX_POD_FEEDS) {
+        if (feed_vscroll_count < FEED_PAGE_SIZE) {
             feed_clips[feed_vscroll_count] = clip;
             feed_lbls[feed_vscroll_count] = t;
             ++feed_vscroll_count;
@@ -1959,7 +2597,7 @@ static void render_eps_ex(bool keep_scroll)
         return;
     }
 
-    set_label_if_changed(eps_batch_lbl, batch_mode ? "取消" : "批量");
+    set_label_if_changed(eps_batch_lbl, batch_mode ? "取消" : "下载");
     if (batch_mode) {
         int sel_cnt = 0;
         for (unsigned int i = 0; i < f->ep_count; ++i)
@@ -2055,11 +2693,9 @@ static void render_eps_ex(bool keep_scroll)
         lv_label_set_long_mode(lbl, LV_LABEL_LONG_WRAP);
         lv_obj_set_style_text_font(lbl, font_sm, 0);
         lv_obj_set_style_text_line_space(lbl, 1, 0);
-        lv_obj_set_style_text_color(lbl, lv_color_white(), 0);
+        lv_obj_set_style_text_color(lbl, ep->downloaded ? COL_GREEN : lv_color_white(), 0);
         if (batch_mode)
             lv_label_set_text_fmt(lbl, "%s %s", batch_sel[i] ? "[✓]" : "[  ]", ep->title);
-        else if (ep->downloaded)
-            lv_label_set_text_fmt(lbl, "[离线] %s", ep->title);
         else
             lv_label_set_text(lbl, ep->title);
         if (ep_vscroll_count < EP_PAGE_SIZE) {
@@ -2069,17 +2705,17 @@ static void render_eps_ex(bool keep_scroll)
         }
 
         if (!batch_mode) {
-            lv_obj_t *dl_b = make_round_btn(row,
-                ep->downloaded ? LV_SYMBOL_OK : LV_SYMBOL_DOWNLOAD,
+            lv_obj_t *pl_b = make_round_btn(row,
+                ep->in_playlist ? LV_SYMBOL_OK : LV_SYMBOL_PLUS,
                 34,
-                ep->downloaded ? lv_color_hex(0x192E26) : lv_color_hex(0x283246),
-                ep->downloaded ? lv_color_hex(0x2E5D49) : COL_BORDER,
+                ep->in_playlist ? lv_color_hex(0x2F261A) : lv_color_hex(0x283246),
+                ep->in_playlist ? COL_ACCENT : COL_BORDER,
                 &lv_font_montserrat_14,
-                ep->downloaded ? NULL : ep_dl_clicked,
+                ep_playlist_clicked,
                 (void *)(uintptr_t)i);
-            lv_obj_set_ext_click_area(dl_b, 4);
-            if (ep->downloaded)
-                lv_obj_set_style_text_color(lv_obj_get_child(dl_b, 0), COL_GREEN, 0);
+            lv_obj_set_ext_click_area(pl_b, 4);
+            lv_obj_set_style_text_color(lv_obj_get_child(pl_b, 0),
+                                        ep->in_playlist ? COL_ACCENT : COL_TEXT, 0);
         }
     }
     lv_obj_update_layout(eps_list);
@@ -2092,6 +2728,135 @@ static void render_eps_ex(bool keep_scroll)
 static void render_eps(void)
 {
     render_eps_ex(false);
+}
+
+static void render_playlist_ex(bool keep_scroll)
+{
+    lv_coord_t prev_y = keep_scroll ? lv_obj_get_scroll_y(playlist_list) : 0;
+    pl_vscroll_count = 0;
+    if (vscroll_dirty_list == playlist_list) {
+        vscroll_dirty = false;
+        vscroll_dirty_list = NULL;
+    }
+    lv_obj_clean(playlist_list);
+    if (!keep_scroll)
+        lv_obj_scroll_to_y(playlist_list, 0, LV_ANIM_OFF);
+
+    unsigned int total = backend_playlist_count();
+    set_label_if_changed(pl_title_lbl, "播放列表");
+    if (total == 0) {
+        lv_obj_add_flag(pl_pager_bar, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_height(playlist_list, 264);
+        lv_obj_set_style_pad_bottom(playlist_list, 44, 0);
+        lv_obj_t *empty = lv_label_create(playlist_list);
+        lv_label_set_text(empty, "播放列表为空\n在订阅节目中点击 + 添加");
+        lv_obj_set_style_text_align(empty, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_style_text_font(empty, font_sm, 0);
+        lv_obj_set_style_text_color(empty, COL_MUTED, 0);
+        lv_obj_update_layout(playlist_list);
+        ui_curved_list_refresh(playlist_list);
+        return;
+    }
+
+    unsigned int total_pages = (total + PL_PAGE_SIZE - 1U) / PL_PAGE_SIZE;
+    if (cur_pl_page >= total_pages)
+        cur_pl_page = total_pages - 1U;
+    unsigned int start = cur_pl_page * PL_PAGE_SIZE;
+    unsigned int end = start + PL_PAGE_SIZE;
+    if (end > total)
+        end = total;
+
+    if (total_pages > 1U) {
+        lv_obj_set_height(playlist_list, 206);
+        lv_obj_set_style_pad_bottom(playlist_list, 10, 0);
+        lv_obj_clear_flag(pl_pager_bar, LV_OBJ_FLAG_HIDDEN);
+        lv_label_set_text_fmt(pl_page_lbl, "%u/%u", cur_pl_page + 1U, total_pages);
+        set_btn_enabled(pl_prev_btn, cur_pl_page > 0U);
+        set_btn_enabled(pl_next_btn, cur_pl_page + 1U < total_pages);
+    } else {
+        lv_obj_add_flag(pl_pager_bar, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_height(playlist_list, 264);
+        lv_obj_set_style_pad_bottom(playlist_list, 44, 0);
+    }
+
+    bool loop_active = backend_is_playlist_loop_active();
+    unsigned int cur_idx = backend_playlist_current_index();
+    lv_coord_t pl_clip_h = 2 * lv_font_get_line_height(font_sm) + 2;
+    lv_coord_t pl_row_h = pl_clip_h + 12;
+
+    for (unsigned int i = start; i < end; ++i) {
+        const playlist_item_t *it = backend_get_playlist_item(i);
+        if (!it)
+            continue;
+        bool is_cur = loop_active && (cur_idx == i);
+
+        lv_obj_t *row = lv_obj_create(playlist_list);
+        lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_size(row, 296, pl_row_h);
+        lv_obj_set_style_bg_color(row, is_cur ? lv_color_hex(0x2F261A) : COL_CARD, 0);
+        lv_obj_set_style_text_color(row, lv_color_white(), 0);
+        lv_obj_set_style_border_width(row, 1, 0);
+        lv_obj_set_style_border_color(row, is_cur ? COL_ACCENT : COL_BORDER, 0);
+        lv_obj_set_style_radius(row, 18, 0);
+        lv_obj_set_style_pad_hor(row, 10, 0);
+        lv_obj_set_style_pad_ver(row, 4, 0);
+        lv_obj_set_style_pad_column(row, 6, 0);
+        lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(row, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+        lv_obj_t *play_area = lv_btn_create(row);
+        lv_obj_set_flex_grow(play_area, 1);
+        lv_obj_set_height(play_area, pl_row_h - 10);
+        lv_obj_set_style_bg_opa(play_area, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_border_width(play_area, 0, 0);
+        lv_obj_set_style_shadow_width(play_area, 0, 0);
+        lv_obj_set_style_pad_all(play_area, 0, 0);
+        lv_obj_add_event_cb(play_area, playlist_play_clicked, LV_EVENT_CLICKED, (void *)(uintptr_t)i);
+
+        lv_obj_t *clip = lv_obj_create(play_area);
+        lv_obj_clear_flag(clip, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_flag(clip, LV_OBJ_FLAG_EVENT_BUBBLE);
+        lv_obj_set_size(clip, lv_pct(100), pl_clip_h);
+        lv_obj_align(clip, LV_ALIGN_LEFT_MID, 0, 0);
+        lv_obj_set_style_bg_opa(clip, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_border_width(clip, 0, 0);
+        lv_obj_set_style_pad_all(clip, 0, 0);
+
+        lv_obj_t *lbl = lv_label_create(clip);
+        lv_obj_add_flag(lbl, LV_OBJ_FLAG_EVENT_BUBBLE);
+        lv_label_set_long_mode(lbl, LV_LABEL_LONG_WRAP);
+        lv_obj_set_style_text_font(lbl, font_sm, 0);
+        lv_obj_set_style_text_line_space(lbl, 1, 0);
+        lv_obj_set_style_text_color(lbl, is_cur ? COL_ACCENT : lv_color_white(), 0);
+        if (it->downloaded)
+            lv_label_set_text_fmt(lbl, "[离线] %s", it->title);
+        else
+            lv_label_set_text(lbl, it->title);
+        if (pl_vscroll_count < PL_PAGE_SIZE) {
+            pl_clips[pl_vscroll_count] = clip;
+            pl_lbls[pl_vscroll_count] = lbl;
+            ++pl_vscroll_count;
+        }
+
+        lv_obj_t *del_b = make_round_btn(row, LV_SYMBOL_TRASH, 34,
+                                         lv_color_hex(0x3B1D24),
+                                         lv_color_hex(0x7F2D3A),
+                                         &lv_font_montserrat_14,
+                                         playlist_remove_clicked,
+                                         (void *)(uintptr_t)i);
+        lv_obj_set_ext_click_area(del_b, 4);
+        lv_obj_set_style_text_color(lv_obj_get_child(del_b, 0), COL_RED, 0);
+    }
+    lv_obj_update_layout(playlist_list);
+    if (keep_scroll && prev_y > 0)
+        lv_obj_scroll_to_y(playlist_list, prev_y, LV_ANIM_OFF);
+    ui_curved_list_refresh(playlist_list);
+    list_vscroll_refresh(playlist_list);
+}
+
+static void render_playlist(void)
+{
+    render_playlist_ex(false);
 }
 
 static void render_rcats(void)
@@ -2167,25 +2932,58 @@ static void render_rstations(void)
     lv_coord_t lh_md = lv_font_get_line_height(font_md);
     for (unsigned int i = start; i < end; ++i) {
         const radio_station_t *st = &c->stations[i];
-        lv_obj_t *row = lv_btn_create(rst_list);
+        lv_obj_t *row = lv_obj_create(rst_list);
+        lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_set_size(row, 296, 50);
         lv_obj_set_style_bg_color(row, COL_CARD, 0);
         lv_obj_set_style_border_width(row, 1, 0);
-        lv_obj_set_style_border_color(row, COL_BORDER, 0);
+        lv_obj_set_style_border_color(row, st->favorite ? lv_color_hex(0x5A2A34) : COL_BORDER, 0);
         lv_obj_set_style_radius(row, 18, 0);
-        lv_obj_set_style_shadow_width(row, 0, 0);
-        lv_obj_set_style_pad_hor(row, 14, 0);
+        lv_obj_set_style_pad_hor(row, 10, 0);
+        lv_obj_set_style_pad_ver(row, 4, 0);
+        lv_obj_set_style_pad_column(row, 6, 0);
         lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
-        lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-        lv_obj_add_event_cb(row, rstation_clicked, LV_EVENT_CLICKED, (void *)(uintptr_t)i);
+        lv_obj_set_flex_align(row, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
-        lv_obj_t *l = lv_label_create(row);
-        lv_obj_set_flex_grow(l, 1);
+        lv_obj_t *play_area = lv_btn_create(row);
+        lv_obj_set_flex_grow(play_area, 1);
+        lv_obj_set_height(play_area, 42);
+        lv_obj_set_style_bg_opa(play_area, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_border_width(play_area, 0, 0);
+        lv_obj_set_style_shadow_width(play_area, 0, 0);
+        lv_obj_set_style_pad_all(play_area, 0, 0);
+        lv_obj_set_style_pad_left(play_area, 4, 0);
+        lv_obj_set_flex_flow(play_area, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(play_area, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_add_event_cb(play_area, rstation_clicked, LV_EVENT_CLICKED, (void *)(uintptr_t)i);
+
+        lv_obj_t *l = lv_label_create(play_area);
+        lv_obj_set_width(l, lv_pct(100));
         lv_obj_set_height(l, lh_md + 2);
         lv_label_set_long_mode(l, LV_LABEL_LONG_DOT);
         lv_obj_set_style_text_font(l, font_md, 0);
         lv_obj_set_style_text_color(l, COL_TEXT, 0);
+        lv_obj_add_flag(l, LV_OBJ_FLAG_EVENT_BUBBLE);
+        lv_obj_clear_flag(l, LV_OBJ_FLAG_CLICKABLE);
         lv_label_set_text(l, st->name);
+
+        lv_obj_t *fav_b = lv_btn_create(row);
+        lv_obj_set_size(fav_b, 34, 34);
+        lv_obj_set_style_radius(fav_b, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_color(fav_b, st->favorite ? lv_color_hex(0x3B1D24) : lv_color_hex(0x283246), 0);
+        lv_obj_set_style_border_width(fav_b, 1, 0);
+        lv_obj_set_style_border_color(fav_b, st->favorite ? lv_color_hex(0x7F2D3A) : COL_BORDER, 0);
+        lv_obj_set_style_shadow_width(fav_b, 0, 0);
+        lv_obj_set_style_pad_all(fav_b, 0, 0);
+        lv_obj_set_ext_click_area(fav_b, 4);
+        lv_obj_add_event_cb(fav_b, rstation_fav_clicked, LV_EVENT_CLICKED, (void *)(uintptr_t)i);
+
+        lv_obj_t *ico = lv_img_create(fav_b);
+        lv_img_set_src(ico, st->favorite ? &k_heart_filled_img : &k_heart_outline_img);
+        lv_obj_set_style_img_recolor(ico, st->favorite ? COL_RED : COL_MUTED, 0);
+        lv_obj_set_style_img_recolor_opa(ico, LV_OPA_COVER, 0);
+        lv_obj_clear_flag(ico, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_center(ico);
     }
     lv_obj_update_layout(rst_list);
     ui_curved_list_refresh(rst_list);
@@ -2272,9 +3070,14 @@ static void render_downloads(void)
         lv_obj_set_style_text_color(sub, COL_MUTED, 0);
         lv_label_set_text_fmt(sub, "%s · %s", it->feed, it->size);
 
-        lv_obj_t *del_b = make_btn(row, "删", 38, 34, lv_color_hex(0x4A2328), font_sm,
-                                   dl_del_clicked, (void *)(uintptr_t)i);
-        lv_obj_set_style_radius(del_b, 17, 0);
+        lv_obj_t *del_b = make_round_btn(row, LV_SYMBOL_TRASH, 34,
+                                         lv_color_hex(0x3B1D24),
+                                         lv_color_hex(0x7F2D3A),
+                                         &lv_font_montserrat_14,
+                                         dl_del_clicked,
+                                         (void *)(uintptr_t)i);
+        lv_obj_set_ext_click_area(del_b, 4);
+        lv_obj_set_style_text_color(lv_obj_get_child(del_b, 0), COL_RED, 0);
     }
     lv_obj_update_layout(dl_list);
     ui_curved_list_refresh(dl_list);
@@ -2378,10 +3181,14 @@ static void render_dl_status(void)
                                           &lv_font_montserrat_14, dlst_task_clicked, (void *)(uintptr_t)i);
             lv_obj_set_ext_click_area(pb, 4);
         } else if (is_deletable) {
-            lv_obj_t *del_b = make_btn(row, "删", 38, 34, lv_color_hex(0x4A2328), font_sm,
-                                       dlst_del_clicked, (void *)(uintptr_t)i);
-            lv_obj_set_style_radius(del_b, 17, 0);
+            lv_obj_t *del_b = make_round_btn(row, LV_SYMBOL_TRASH, 34,
+                                             lv_color_hex(0x3B1D24),
+                                             lv_color_hex(0x7F2D3A),
+                                             &lv_font_montserrat_14,
+                                             dlst_del_clicked,
+                                             (void *)(uintptr_t)i);
             lv_obj_set_ext_click_area(del_b, 4);
+            lv_obj_set_style_text_color(lv_obj_get_child(del_b, 0), COL_RED, 0);
         } else if (is_done) {
             lv_obj_t *ok = lv_label_create(row);
             lv_label_set_text(ok, LV_SYMBOL_OK);
@@ -2444,20 +3251,18 @@ static void build_home(void)
     style_scr(scr_home);
 
     lv_coord_t lh_sm = lv_font_get_line_height(font_sm);
-    lv_coord_t t_h = lh_sm > 24 ? 24 : lh_sm;
-    lv_coord_t s_h = lh_sm > 22 ? 22 : lh_sm;
 
     /* Top arc-friendly now-playing bar with mini vinyl & one-tap play/pause */
     lv_obj_t *np_card = lv_btn_create(scr_home);
-    lv_obj_set_size(np_card, 240, 52);
-    lv_obj_align(np_card, LV_ALIGN_TOP_MID, 0, 47);
-    lv_obj_set_style_radius(np_card, 26, 0);
+    lv_obj_set_size(np_card, 240, 54);
+    lv_obj_align(np_card, LV_ALIGN_TOP_MID, 0, 46);
+    lv_obj_set_style_radius(np_card, 27, 0);
     lv_obj_set_style_bg_color(np_card, lv_color_hex(0x1E2536), 0);
     lv_obj_set_style_border_width(np_card, 1, 0);
     lv_obj_set_style_border_color(np_card, lv_color_hex(0x34405A), 0);
     lv_obj_set_style_shadow_width(np_card, 0, 0);
     lv_obj_set_style_pad_hor(np_card, 7, 0);
-    lv_obj_set_style_pad_ver(np_card, 4, 0);
+    lv_obj_set_style_pad_ver(np_card, 2, 0);
     lv_obj_set_style_pad_column(np_card, 8, 0);
     lv_obj_set_flex_flow(np_card, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(np_card, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
@@ -2486,23 +3291,31 @@ static void build_home(void)
     lv_obj_clear_flag(txt_col, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_flag(txt_col, LV_OBJ_FLAG_EVENT_BUBBLE);
     lv_obj_set_flex_grow(txt_col, 1);
-    lv_obj_set_height(txt_col, 46);
+    lv_coord_t txt_h = 2 * lh_sm;
+    lv_coord_t row_gap = 0;
+    if (txt_h > 48) {
+        row_gap = 48 - txt_h;
+        txt_h = 48;
+    }
+    lv_obj_set_height(txt_col, txt_h);
     lv_obj_set_style_bg_opa(txt_col, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(txt_col, 0, 0);
     lv_obj_set_style_pad_all(txt_col, 0, 0);
-    lv_obj_set_style_pad_row(txt_col, 0, 0);
+    lv_obj_set_style_pad_row(txt_col, row_gap, 0);
     lv_obj_set_flex_flow(txt_col, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_flex_align(txt_col, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
 
     home_np_title = lv_label_create(txt_col);
-    lv_obj_set_size(home_np_title, lv_pct(100), t_h);
-    lv_label_set_long_mode(home_np_title, LV_LABEL_LONG_DOT);
+    lv_obj_set_size(home_np_title, lv_pct(100), lh_sm);
+    lv_label_set_long_mode(home_np_title, LV_LABEL_LONG_SCROLL_CIRCULAR);
+    lv_obj_set_style_anim_speed(home_np_title, 22, 0);
     lv_obj_set_style_text_font(home_np_title, font_sm, 0);
     lv_obj_set_style_text_color(home_np_title, COL_TEXT, 0);
 
     home_np_sub = lv_label_create(txt_col);
-    lv_obj_set_size(home_np_sub, lv_pct(100), s_h);
-    lv_label_set_long_mode(home_np_sub, LV_LABEL_LONG_DOT);
+    lv_obj_set_size(home_np_sub, lv_pct(100), lh_sm);
+    lv_label_set_long_mode(home_np_sub, LV_LABEL_LONG_SCROLL_CIRCULAR);
+    lv_obj_set_style_anim_speed(home_np_sub, 22, 0);
     lv_obj_set_style_text_font(home_np_sub, font_sm, 0);
     lv_obj_set_style_text_color(home_np_sub, COL_ACCENT, 0);
 
@@ -2633,8 +3446,8 @@ static void build_nowplaying(void)
     lv_coord_t title_clip_h = 2 * lh_lg + 2;
     if (title_clip_h < 54)
         title_clip_h = 54;
-    if (title_clip_h > 64)
-        title_clip_h = 64;
+    if (title_clip_h > 74)
+        title_clip_h = 74;
 
     np_title_clip = lv_obj_create(scr_np);
     lv_obj_clear_flag(np_title_clip, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
@@ -2665,7 +3478,7 @@ static void build_nowplaying(void)
     lv_obj_set_style_pad_column(np_meta_row, 6, 0);
     lv_obj_set_flex_flow(np_meta_row, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(np_meta_row, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_align(np_meta_row, LV_ALIGN_TOP_MID, 0, 82 + title_clip_h + 2);
+    lv_obj_align(np_meta_row, LV_ALIGN_TOP_MID, 0, 82 + title_clip_h + 1);
 
     np_sub_lbl = lv_label_create(np_meta_row);
     lv_obj_set_size(np_sub_lbl, 100, lh_sm + 2);
@@ -2689,7 +3502,7 @@ static void build_nowplaying(void)
     lv_obj_t *halo = lv_obj_create(scr_np);
     lv_obj_clear_flag(halo, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_size(halo, 72, 72);
-    lv_obj_align(halo, LV_ALIGN_TOP_MID, 0, 174);
+    lv_obj_align(halo, LV_ALIGN_TOP_MID, 0, 180);
     lv_obj_set_style_radius(halo, LV_RADIUS_CIRCLE, 0);
     lv_obj_set_style_bg_opa(halo, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(halo, 1, 0);
@@ -2697,23 +3510,23 @@ static void build_nowplaying(void)
     lv_obj_set_style_border_opa(halo, LV_OPA_40, 0);
 
     np_rew_btn = make_round_btn(scr_np, "-15s", 52, COL_CARD, COL_BORDER, font_sm, np_rew_click, NULL);
-    lv_obj_align(np_rew_btn, LV_ALIGN_TOP_MID, -80, 184);
+    lv_obj_align(np_rew_btn, LV_ALIGN_TOP_MID, -80, 190);
 
     lv_obj_t *play_btn = make_btn(scr_np, LV_SYMBOL_PLAY, 60, 60, COL_ACCENT,
                                   &lv_font_montserrat_24, np_play_toggle, NULL);
     lv_obj_set_style_radius(play_btn, LV_RADIUS_CIRCLE, 0);
     np_play_lbl = lv_obj_get_child(play_btn, 0);
     lv_obj_set_style_text_color(np_play_lbl, COL_ACCENT_DARK, 0);
-    lv_obj_align(play_btn, LV_ALIGN_TOP_MID, 0, 180);
+    lv_obj_align(play_btn, LV_ALIGN_TOP_MID, 0, 186);
 
     np_fwd_btn = make_round_btn(scr_np, "+30s", 52, COL_CARD, COL_BORDER, font_sm, np_fwd_click, NULL);
-    lv_obj_align(np_fwd_btn, LV_ALIGN_TOP_MID, 80, 184);
+    lv_obj_align(np_fwd_btn, LV_ALIGN_TOP_MID, 80, 190);
 
     /* Secondary row: Stop + Outer Ring Volume Toggle */
     lv_obj_t *sec_row = lv_obj_create(scr_np);
     lv_obj_clear_flag(sec_row, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_size(sec_row, LV_SIZE_CONTENT, 36);
-    lv_obj_align(sec_row, LV_ALIGN_TOP_MID, 0, 250);
+    lv_obj_align(sec_row, LV_ALIGN_TOP_MID, 0, 256);
     lv_obj_set_style_bg_opa(sec_row, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(sec_row, 0, 0);
     lv_obj_set_style_pad_all(sec_row, 0, 0);
@@ -2751,7 +3564,7 @@ static void build_nowplaying(void)
     lv_obj_t *np_time_pill = lv_obj_create(scr_np);
     lv_obj_clear_flag(np_time_pill, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_size(np_time_pill, LV_SIZE_CONTENT, 28);
-    lv_obj_align(np_time_pill, LV_ALIGN_TOP_MID, 0, 294);
+    lv_obj_align(np_time_pill, LV_ALIGN_TOP_MID, 0, 298);
     lv_obj_set_style_radius(np_time_pill, 14, 0);
     lv_obj_set_style_bg_color(np_time_pill, COL_PANEL, 0);
     lv_obj_set_style_border_width(np_time_pill, 1, 0);
@@ -2773,11 +3586,14 @@ static void build_feeds(void)
     style_scr(scr_feeds);
     lv_obj_add_event_cb(scr_feeds, swipe_to_home, LV_EVENT_GESTURE, NULL);
 
-    make_sub_header(scr_feeds, "播客订阅", go_home, "刷新", feeds_refresh, NULL, NULL);
+    make_sub_header(scr_feeds, "播客订阅", go_home, "刷新", feeds_refresh, &feeds_title_lbl, NULL);
     feeds_list = make_list_box(scr_feeds, 84, 264);
     lv_obj_add_event_cb(feeds_list, list_vscroll_event_cb, LV_EVENT_SCROLL_BEGIN, NULL);
     lv_obj_add_event_cb(feeds_list, list_vscroll_event_cb, LV_EVENT_SCROLL, NULL);
     lv_obj_add_event_cb(feeds_list, list_vscroll_event_cb, LV_EVENT_SCROLL_END, NULL);
+    feeds_pager_bar = make_pager_bar(scr_feeds, feed_prev_page, feed_next_page,
+                                     &feeds_prev_btn, &feeds_page_lbl, &feeds_next_btn);
+    lv_obj_add_flag(feeds_pager_bar, LV_OBJ_FLAG_HIDDEN);
 }
 
 static void build_eps(void)
@@ -2786,7 +3602,7 @@ static void build_eps(void)
     style_scr(scr_eps);
     lv_obj_add_event_cb(scr_eps, swipe_to_feeds, LV_EVENT_GESTURE, NULL);
 
-    make_sub_header(scr_eps, "播客", go_feeds, "批量", eps_toggle_batch,
+    make_sub_header(scr_eps, "播客", go_feeds, "下载", eps_toggle_batch,
                     &eps_title_lbl, &eps_batch_lbl);
     eps_list = make_list_box(scr_eps, 84, 206);
     lv_obj_set_style_pad_bottom(eps_list, 10, 0);
@@ -2824,6 +3640,24 @@ static void build_eps(void)
     lv_obj_set_ext_click_area(eps_batch_next_btn, 4);
 
     lv_obj_add_flag(eps_batch_bar, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void build_playlist(void)
+{
+    scr_playlist = lv_obj_create(NULL);
+    style_scr(scr_playlist);
+    lv_obj_add_event_cb(scr_playlist, swipe_to_feeds, LV_EVENT_GESTURE, NULL);
+
+    make_sub_header(scr_playlist, "播放列表", go_feeds, "清空", playlist_clear_clicked,
+                    &pl_title_lbl, &pl_clear_lbl);
+    playlist_list = make_list_box(scr_playlist, 84, 206);
+    lv_obj_set_style_pad_bottom(playlist_list, 10, 0);
+    lv_obj_add_event_cb(playlist_list, list_vscroll_event_cb, LV_EVENT_SCROLL_BEGIN, NULL);
+    lv_obj_add_event_cb(playlist_list, list_vscroll_event_cb, LV_EVENT_SCROLL, NULL);
+    lv_obj_add_event_cb(playlist_list, list_vscroll_event_cb, LV_EVENT_SCROLL_END, NULL);
+
+    pl_pager_bar = make_pager_bar(scr_playlist, pl_prev_page, pl_next_page,
+                                  &pl_prev_btn, &pl_page_lbl, &pl_next_btn);
 }
 
 static void build_rcats(void)
@@ -3017,8 +3851,6 @@ static void build_settings(void)
     lv_obj_set_style_text_color(set_bt_codec_lbl, COL_BT_BLUE, 0);
     make_round_btn(bc, "+", 32, COL_PANEL, COL_BORDER, font_md, set_bt_codec_toggle, NULL);
 
-    make_set_link(set_list, "关于", "v" APP_VERSION, 52, show_about);
-
     lv_obj_t *lim = make_set_row(set_list, "边播限速", 54);
     make_round_btn(lim, "-", 32, COL_PANEL, COL_BORDER, font_md, set_dl_limit_delta, (void *)(intptr_t)(-1));
     set_dl_limit_lbl = lv_label_create(lim);
@@ -3027,6 +3859,8 @@ static void build_settings(void)
     lv_obj_set_style_text_font(set_dl_limit_lbl, font_sm, 0);
     lv_obj_set_style_text_color(set_dl_limit_lbl, COL_ACCENT, 0);
     make_round_btn(lim, "+", 32, COL_PANEL, COL_BORDER, font_md, set_dl_limit_delta, (void *)(intptr_t)1);
+
+    make_set_link(set_list, "关于", "v" APP_VERSION, 52, show_about);
 
     lv_obj_update_layout(set_list);
     ui_curved_list_refresh(set_list);
@@ -3039,11 +3873,13 @@ void ui_create(void)
     build_nowplaying();
     build_feeds();
     build_eps();
+    build_playlist();
     build_rcats();
     build_rstations();
     build_downloads();
     build_dl_status();
     build_settings();
+    discover_ui_init(font_sm, font_md, font_lg);
     status_bar_create();
     create_vol_popup();
 
@@ -3081,7 +3917,8 @@ void ui_poll(void)
         vscroll_dirty = false;
         vscroll_dirty_list = NULL;
         if ((dirty == eps_list && cur == scr_eps) ||
-            (dirty == feeds_list && cur == scr_feeds)) {
+            (dirty == feeds_list && cur == scr_feeds) ||
+            (dirty == playlist_list && cur == scr_playlist)) {
             list_vscroll_refresh(dirty);
         }
     }
@@ -3099,11 +3936,34 @@ void ui_poll(void)
     lv_obj_t *act = lv_scr_act();
     unsigned int ep_ver = backend_episodes_version();
     if (ep_ver != last_ep_ver) {
-        last_ep_ver = ep_ver;
-        if (act == scr_feeds)
-            render_feeds();
-        else if (act == scr_eps)
-            render_eps_ex(true);
+        if (!(act == scr_feeds && feed_dragging)) {
+            last_ep_ver = ep_ver;
+            if (act == scr_feeds)
+                render_feeds();
+            else if (act == scr_eps)
+                render_eps_ex(true);
+        }
+    }
+    unsigned int pl_ver = backend_playlist_version();
+    bool pl_active = backend_is_playlist_loop_active();
+    unsigned int pl_cur_idx = backend_playlist_current_index();
+    if (pl_ver != last_playlist_ver) {
+        if (!(act == scr_feeds && feed_dragging)) {
+            last_playlist_ver = pl_ver;
+            last_pl_active = pl_active;
+            last_pl_cur_idx = pl_cur_idx;
+            if (act == scr_playlist)
+                render_playlist_ex(true);
+            else if (act == scr_feeds)
+                render_feeds();
+            else if (act == scr_eps)
+                render_eps_ex(true);
+        }
+    } else if (act == scr_playlist &&
+               (pl_active != last_pl_active || pl_cur_idx != last_pl_cur_idx)) {
+        last_pl_active = pl_active;
+        last_pl_cur_idx = pl_cur_idx;
+        render_playlist_ex(true);
     }
     unsigned int radio_ver = backend_radios_version();
     if (radio_ver != last_radio_ver) {
@@ -3145,13 +4005,158 @@ void ui_poll(void)
         update_nowplaying();
     else if (act == scr_settings)
         update_settings_labels();
+    discover_ui_poll();
+}
+
+void ui_on_screen_sleep(void)
+{
+    if (feed_dragging) {
+        feed_drag_reset_visuals();
+        render_feeds();
+    }
+    stop_all_vscrolls();
+    if (vol_popup && !lv_obj_has_flag(vol_popup, LV_OBJ_FLAG_HIDDEN))
+        lv_obj_add_flag(vol_popup, LV_OBJ_FLAG_HIDDEN);
+    if (vol_sync_pending) {
+        vol_sync_pending = false;
+        app_sync_system_volume();
+    }
+}
+
+void ui_on_screen_wake(void)
+{
+    status_bar_force_refresh();
+    lv_obj_t *act = lv_scr_act();
+    if (act == scr_home) {
+        update_home();
+    } else if (act == scr_np) {
+        update_nowplaying();
+        if (np_title_clip && np_title_lbl)
+            setup_vscroll_label(np_title_clip, np_title_lbl, LV_ALIGN_CENTER, LV_ALIGN_TOP_MID);
+    } else if (act == scr_feeds) {
+        list_vscroll_refresh(feeds_list);
+    } else if (act == scr_eps) {
+        list_vscroll_refresh(eps_list);
+    } else if (act == scr_playlist) {
+        list_vscroll_refresh(playlist_list);
+    } else if (act == scr_settings) {
+        update_settings_labels();
+    }
+    if (act)
+        lv_obj_invalidate(act);
+}
+
+void ui_show_poweroff_screen(void)
+{
+    ui_on_screen_sleep();
+    status_bar_set_visible(false);
+
+    if (!scr_poweroff) {
+        scr_poweroff = lv_obj_create(NULL);
+        lv_obj_set_style_bg_color(scr_poweroff, lv_color_hex(0x090B10), 0);
+        lv_obj_set_style_bg_opa(scr_poweroff, LV_OPA_COVER, 0);
+        lv_obj_clear_flag(scr_poweroff, LV_OBJ_FLAG_SCROLLABLE);
+
+        po_arc = lv_arc_create(scr_poweroff);
+        lv_obj_set_size(po_arc, 336, 336);
+        lv_obj_center(po_arc);
+        lv_arc_set_rotation(po_arc, 270);
+        lv_arc_set_bg_angles(po_arc, 0, 360);
+        lv_arc_set_range(po_arc, 0, 360);
+        lv_arc_set_value(po_arc, 120);
+        lv_obj_clear_flag(po_arc, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_style_arc_width(po_arc, 8, LV_PART_MAIN);
+        lv_obj_set_style_arc_width(po_arc, 8, LV_PART_INDICATOR);
+        lv_obj_set_style_arc_color(po_arc, lv_color_hex(0x1B2232), LV_PART_MAIN);
+        lv_obj_set_style_arc_color(po_arc, COL_ACCENT, LV_PART_INDICATOR);
+        lv_obj_set_style_arc_rounded(po_arc, true, LV_PART_INDICATOR);
+        lv_obj_set_style_bg_opa(po_arc, LV_OPA_TRANSP, LV_PART_KNOB);
+        lv_obj_set_style_border_width(po_arc, 0, LV_PART_KNOB);
+
+        lv_obj_t *inner_ring = lv_obj_create(scr_poweroff);
+        lv_obj_clear_flag(inner_ring, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_size(inner_ring, 124, 124);
+        lv_obj_align(inner_ring, LV_ALIGN_TOP_MID, 0, 89);
+        lv_obj_set_style_radius(inner_ring, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_opa(inner_ring, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_border_width(inner_ring, 1, 0);
+        lv_obj_set_style_border_color(inner_ring, lv_color_hex(0x2B344A), 0);
+
+        po_icon_bg = lv_obj_create(scr_poweroff);
+        lv_obj_clear_flag(po_icon_bg, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_size(po_icon_bg, 86, 86);
+        lv_obj_align(po_icon_bg, LV_ALIGN_TOP_MID, 0, 108);
+        lv_obj_set_style_radius(po_icon_bg, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_color(po_icon_bg, lv_color_hex(0x2B2014), 0);
+        lv_obj_set_style_border_width(po_icon_bg, 2, 0);
+        lv_obj_set_style_border_color(po_icon_bg, COL_ACCENT, 0);
+
+        lv_obj_t *ico = lv_label_create(po_icon_bg);
+        lv_label_set_text(ico, LV_SYMBOL_POWER);
+        lv_obj_set_style_text_font(ico, &lv_font_montserrat_24, 0);
+        lv_obj_set_style_text_color(ico, COL_ACCENT, 0);
+        lv_obj_center(ico);
+
+        po_title_lbl = lv_label_create(scr_poweroff);
+        lv_obj_set_style_text_font(po_title_lbl, font_lg, 0);
+        lv_obj_set_style_text_color(po_title_lbl, COL_TEXT, 0);
+        lv_label_set_text(po_title_lbl, "正在关机...");
+        lv_obj_align(po_title_lbl, LV_ALIGN_TOP_MID, 0, 224);
+
+        po_sub_lbl = lv_label_create(scr_poweroff);
+        lv_obj_set_style_text_font(po_sub_lbl, font_sm, 0);
+        lv_obj_set_style_text_color(po_sub_lbl, COL_MUTED, 0);
+        lv_label_set_text(po_sub_lbl, "正在保存数据...");
+        lv_obj_align(po_sub_lbl, LV_ALIGN_TOP_MID, 0, 260);
+    }
+
+    lv_scr_load(scr_poweroff);
+    lv_refr_now(NULL);
+}
+
+void ui_update_poweroff_anim(uint32_t elapsed_ms, int stage, bool done, uint32_t outro_ms)
+{
+    if (!scr_poweroff || !po_arc || !po_title_lbl || !po_sub_lbl || !po_icon_bg)
+        return;
+
+    if (!done) {
+        uint16_t rot = (uint16_t)((270U + (elapsed_ms * 180U) / 1000U) % 360U);
+        int16_t sweep = (int16_t)(120U + (elapsed_ms < 600U ? (elapsed_ms * 120U) / 600U : 120U));
+        lv_arc_set_rotation(po_arc, rot);
+        lv_arc_set_value(po_arc, sweep);
+        set_label_if_changed(po_title_lbl, "正在关机...");
+        if (stage == 1)
+            set_label_if_changed(po_sub_lbl, "正在保存播放进度...");
+        else if (stage == 2)
+            set_label_if_changed(po_sub_lbl, "正在关闭蓝牙与网络...");
+        else
+            set_label_if_changed(po_sub_lbl, "已安全保存");
+    } else {
+        uint32_t p = outro_ms > 400U ? 400U : outro_ms;
+        int16_t sweep = (int16_t)((240U * (400U - p)) / 400U);
+        lv_opa_t opa = (lv_opa_t)((255U * (400U - p)) / 400U);
+        lv_arc_set_value(po_arc, sweep);
+        lv_obj_set_style_arc_opa(po_arc, opa, LV_PART_INDICATOR);
+        lv_obj_set_style_arc_opa(po_arc, opa, LV_PART_MAIN);
+        lv_obj_set_style_border_opa(po_icon_bg, opa, 0);
+        lv_obj_set_style_bg_opa(po_icon_bg, opa, 0);
+        lv_obj_t *ico = lv_obj_get_child(po_icon_bg, 0);
+        if (ico)
+            lv_obj_set_style_text_opa(ico, opa, 0);
+        set_label_if_changed(po_title_lbl, "再见");
+        set_label_if_changed(po_sub_lbl, "即将断电");
+        lv_obj_set_style_text_opa(po_title_lbl, opa, 0);
+        lv_obj_set_style_text_opa(po_sub_lbl, opa, 0);
+    }
 }
 
 void ui_destroy(void)
 {
+    discover_ui_destroy();
     stop_all_vscrolls();
     feed_vscroll_count = 0;
     ep_vscroll_count = 0;
+    pl_vscroll_count = 0;
     if (ft_sm_ok) { lv_ft_font_destroy(ft_sm.font); ft_sm_ok = false; }
     if (ft_md_ok) { lv_ft_font_destroy(ft_md.font); ft_md_ok = false; }
     if (ft_lg_ok) { lv_ft_font_destroy(ft_lg.font); ft_lg_ok = false; }

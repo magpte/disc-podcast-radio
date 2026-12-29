@@ -6,9 +6,11 @@
 #include "key_input.h"
 #include "lvgl/lvgl.h"
 #include "player.h"
+#include "pod_discover.h"
 #include "screen_control.h"
 #include "status_bar.h"
 #include "ui.h"
+#include "version.h"
 #include "wireless.h"
 
 #include <errno.h>
@@ -27,6 +29,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -39,6 +42,38 @@ typedef struct {
     unsigned int initial_volume;
     disc_hw_audio *session;
 } audio_startup_t;
+
+typedef struct {
+    audio_startup_t *audio_st;
+    bool *audio_starting;
+    atomic_int stage;
+    atomic_bool finished;
+} poweroff_cleanup_ctx_t;
+
+static uint64_t monotonic_ms64(void);
+
+static void *poweroff_cleanup_worker(void *arg)
+{
+    poweroff_cleanup_ctx_t *ctx = arg;
+    atomic_store(&ctx->stage, 1);
+
+    player_shutdown();
+
+    if (ctx->audio_starting && *ctx->audio_starting) {
+        pthread_join(ctx->audio_st->thread, NULL);
+        *ctx->audio_starting = false;
+        app.audio = ctx->audio_st->session;
+    }
+
+    backend_stop();
+
+    atomic_store(&ctx->stage, 2);
+    wireless_shutdown();
+
+    atomic_store(&ctx->stage, 3);
+    atomic_store(&ctx->finished, true);
+    return NULL;
+}
 
 static lv_color_t pixels[SCREEN_SIZE * SCREEN_SIZE];
 
@@ -73,7 +108,6 @@ static void *audio_init_worker(void *arg)
     } else {
         unsigned int att = app_volume_to_attenuation(st->initial_volume);
         (void)disc_hw_audio_set_attenuation(session, att, att);
-        app_logf("main", "CS43131 DAC ready (48000 Hz, vol=%u)", st->initial_volume);
     }
     st->session = session;
     atomic_store(&st->finished, true);
@@ -199,11 +233,14 @@ static int run_app(const char *touch_path)
 
     uint32_t prev = monotonic_ms();
     uint64_t last_pm_check_ms = 0;
+    uint64_t last_bt_check_ms = 0;
     uint64_t last_sleep_check_ms = 0;
     while (!app_exiting() && fbdev_is_ready()) {
         uint64_t now64 = monotonic_ms64();
         uint32_t now = (uint32_t)now64;
-        lv_tick_inc(now - prev);
+        bool scr_off = screen_control_is_off();
+        if (!scr_off)
+            lv_tick_inc(now - prev);
         prev = now;
 
         if (audio_starting && atomic_load(&audio_st.finished)) {
@@ -222,6 +259,7 @@ static int run_app(const char *touch_path)
         key_input_poll();
         wireless_poll();
         backend_poll_files();
+        backend_tick_playlist();
         status_bar_check_battery_guard();
 
         if (now64 - last_pm_check_ms >= 1000ULL) {
@@ -229,13 +267,19 @@ static int run_app(const char *touch_path)
             player_snapshot_t snap;
             player_get_snapshot(&snap);
             const dl_status_t *dlst = backend_get_dl_status();
-            bool need_active_wifi = ((snap.state == PLAYER_PLAYING || snap.state == PLAYER_CONNECTING) &&
-                                     strcmp(snap.media_type, "radio") == 0) ||
-                                    (dlst && dlst->active > 0);
+            bool need_active_wifi = (snap.state == PLAYER_CONNECTING) ||
+                                    (snap.state == PLAYER_PLAYING && strcmp(snap.media_type, "radio") == 0) ||
+                                    (dlst && dlst->active > 0) ||
+                                    pod_discover_is_busy();
             wireless_set_wifi_powersave(!need_active_wifi);
         }
 
-        bool scr_off = screen_control_is_off();
+        if (now64 - last_bt_check_ms >= 5000ULL) {
+            last_bt_check_ms = now64;
+            wireless_check_bt_link();
+        }
+
+        scr_off = screen_control_is_off();
         if (!scr_off) {
             status_bar_update();
             ui_poll();
@@ -244,16 +288,10 @@ static int run_app(const char *touch_path)
             if (now64 - last_sleep_check_ms >= 500ULL) {
                 last_sleep_check_ms = now64;
                 int sleep_sec = backend_get_auto_sleep_sec();
-                if (sleep_sec > 0) {
-                    player_snapshot_t snap;
-                    player_get_snapshot(&snap);
-                    if (snap.state == PLAYER_PLAYING &&
-                        lv_disp_get_inactive_time(NULL) >= (uint32_t)sleep_sec * 1000U) {
-                        screen_control_sleep();
-                        scr_off = screen_control_is_off();
-                        if (scr_off)
-                            app_logf("main", "Auto screen off after %ds inactivity while playing", sleep_sec);
-                    }
+                if (sleep_sec > 0 &&
+                    lv_disp_get_inactive_time(NULL) >= (uint32_t)sleep_sec * 1000U) {
+                    screen_control_sleep();
+                    scr_off = screen_control_is_off();
                 }
             }
         }
@@ -275,7 +313,7 @@ static int run_app(const char *touch_path)
             pfds[nfds].revents = 0;
             ++nfds;
         }
-        int timeout_ms = scr_off ? 200 : 5;
+        int timeout_ms = scr_off ? 1000 : 5;
         if (nfds > 0)
             (void)poll(pfds, (nfds_t)nfds, timeout_ms);
         else
@@ -286,37 +324,82 @@ static int run_app(const char *touch_path)
 cleanup:
     {
         uint64_t exit_t0 = monotonic_ms64();
-        uint64_t step_t0 = exit_t0;
-        app_logf_sync("exit", "[1/7] exit requested (poweroff=%d, bt=%d, wifi=%d)",
-                      app.poweroff_requested ? 1 : 0,
-                      wireless_bt_running() || wireless_bt_stopping() ? 1 : 0,
-                      wireless_wifi_running() ? 1 : 0);
 
-        screen_control_wake();
-        app_sync_system_volume();
+        if (app.poweroff_requested) {
+            if (screen_control_is_off())
+                screen_control_wake();
+            unsigned int start_bri = screen_control_get_wake_brightness();
+            if (start_bri < 10U)
+                start_bri = 40U;
 
-        step_t0 = monotonic_ms64();
-        player_shutdown();
-        app_logf_sync("exit", "[2/7] player_shutdown done in %llums (quick=%d)",
-                      (unsigned long long)(monotonic_ms64() - step_t0),
-                      player_needs_quick_exit() ? 1 : 0);
+            app_sync_system_volume();
+            ui_show_poweroff_screen();
 
-        if (audio_starting) {
-            pthread_join(audio_st.thread, NULL);
-            app.audio = audio_st.session;
+            poweroff_cleanup_ctx_t po_ctx = {
+                .audio_st = &audio_st,
+                .audio_starting = &audio_starting,
+                .stage = 0,
+                .finished = false,
+            };
+            pthread_t po_thread;
+            bool po_async = (pthread_create(&po_thread, NULL, poweroff_cleanup_worker, &po_ctx) == 0);
+            if (!po_async) {
+                (void)poweroff_cleanup_worker(&po_ctx);
+            }
+
+            uint64_t po_t0 = monotonic_ms64();
+            uint64_t po_prev = po_t0;
+            uint64_t outro_t0 = 0;
+            bool outro_active = false;
+            while (true) {
+                uint64_t now64 = monotonic_ms64();
+                uint32_t dt = (uint32_t)(now64 - po_prev);
+                uint32_t elapsed = (uint32_t)(now64 - po_t0);
+                po_prev = now64;
+
+                bool done = atomic_load(&po_ctx.finished);
+                int stage = atomic_load(&po_ctx.stage);
+                if (done && !outro_active && elapsed >= 800U) {
+                    outro_active = true;
+                    outro_t0 = now64;
+                }
+                uint32_t outro_ms = outro_active ? (uint32_t)(now64 - outro_t0) : 0U;
+
+                lv_tick_inc(dt);
+                ui_update_poweroff_anim(elapsed, stage, outro_active, outro_ms);
+                lv_timer_handler();
+
+                if (outro_active) {
+                    uint32_t p = outro_ms > 400U ? 400U : outro_ms;
+                    unsigned int bri = (unsigned int)((start_bri * (400U - p)) / 400U);
+                    (void)disc_hw_backlight_set(bri);
+                    if (outro_ms >= 400U)
+                        break;
+                }
+                if (elapsed >= 8000U)
+                    break;
+                usleep(33000U);
+            }
+
+            if (po_async)
+                pthread_join(po_thread, NULL);
+            (void)disc_hw_screen_set(0);
+            (void)disc_hw_touch_set_awake(0);
+        } else {
+            screen_control_wake();
+            app_sync_system_volume();
+
+            player_shutdown();
+
+            if (audio_starting) {
+                pthread_join(audio_st.thread, NULL);
+                app.audio = audio_st.session;
+            }
+
+            backend_stop();
+            wireless_shutdown();
         }
 
-        step_t0 = monotonic_ms64();
-        backend_stop();
-        app_logf_sync("exit", "[3/7] backend_stop done in %llums",
-                      (unsigned long long)(monotonic_ms64() - step_t0));
-
-        step_t0 = monotonic_ms64();
-        wireless_shutdown();
-        app_logf_sync("exit", "[4/7] wireless_shutdown done in %llums",
-                      (unsigned long long)(monotonic_ms64() - step_t0));
-
-        step_t0 = monotonic_ms64();
         key_input_close();
         ui_destroy();
         evdev_close();
@@ -326,17 +409,13 @@ cleanup:
             result = -1;
         }
         close(fb);
-        app_logf_sync("exit", "[5/7] ui/fb restored in %llums",
-                      (unsigned long long)(monotonic_ms64() - step_t0));
 
-        step_t0 = monotonic_ms64();
         disc_hw_audio_close(app.audio);
         app.audio = NULL;
-        app_logf_sync("exit", "[6/7] dac closed in %llums",
-                      (unsigned long long)(monotonic_ms64() - step_t0));
 
-        app_logf_sync("exit", "[7/7] podcast_radio exiting cleanly (rc=%d, poweroff=%d, total=%llums)",
+        app_logf_sync("exit", "Clean exit (rc=%d, poweroff=%d, quick=%d, total=%llums)",
                       result, app.poweroff_requested ? 1 : 0,
+                      player_needs_quick_exit() ? 1 : 0,
                       (unsigned long long)(monotonic_ms64() - exit_t0));
         app_log_close();
     }
@@ -347,6 +426,40 @@ static void usage(FILE *s)
 {
     fputs("Usage: podcast_radio [--no-audio] [--touch /dev/input/eventN]\n"
           "       podcast_radio --help\n", s);
+}
+
+static void run_cmd_wait(const char *path, char *const argv[])
+{
+    pid_t pid = fork();
+    if (pid == 0) {
+        int null_fd = open("/dev/null", O_WRONLY | O_CLOEXEC);
+        if (null_fd >= 0) {
+            (void)dup2(null_fd, STDOUT_FILENO);
+            (void)dup2(null_fd, STDERR_FILENO);
+            close(null_fd);
+        }
+        execv(path, argv);
+        _exit(127);
+    }
+    if (pid > 0) {
+        int status = 0;
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+            ;
+    }
+}
+
+static void write_small_file(const char *path, const char *content, bool create)
+{
+    int flags = O_WRONLY | O_CLOEXEC | (create ? (O_CREAT | O_TRUNC) : 0);
+    int fd = open(path, flags, 0644);
+    if (fd < 0)
+        return;
+    size_t len = strlen(content);
+    ssize_t wr = write(fd, content, len);
+    (void)wr;
+    if (create)
+        (void)fsync(fd);
+    close(fd);
 }
 
 int main(int argc, char **argv)
@@ -391,11 +504,31 @@ int main(int argc, char **argv)
 
     resolve_app_dir();
     app_log_init();
-    app_logf("main", "podcast_radio started (data_dir=%s, audio=%d)", app.data_dir, app.audio_enabled ? 1 : 0);
+    app_logf("main", "podcast_radio v%s started (data_dir=%s, audio=%d)",
+             APP_VERSION, app.data_dir, app.audio_enabled ? 1 : 0);
     app_init_volume();
     int rc = run_app(touch_path);
     if (app.poweroff_requested) {
+        int bat_cur = 0;
+        bool charging = (disc_hw_battery_current_raw(&bat_cur) == 0 && bat_cur > 0);
+        if (charging)
+            write_small_file("/usr/data/power_off_mark", "1\n", true);
+
+        char *wdt_argv[] = {"cmd_watchdog", "stop", NULL};
+        run_cmd_wait("/usr/bin/cmd_watchdog", wdt_argv);
+
+        char *ka_argv[] = {"killall", "-9", "fiio_init.sh", NULL};
+        run_cmd_wait("/usr/bin/killall", ka_argv);
+
+        (void)disc_hw_screen_set(0);
+        (void)disc_hw_touch_set_awake(0);
+
+        write_small_file("/sys/class/rfkill/rfkill0/state", "0\n", false);
+
         sync();
+        usleep(200000U);
+        sync();
+        execl("/sbin/poweroff", "poweroff", "-f", (char *)NULL);
         execl("/sbin/poweroff", "poweroff", (char *)NULL);
         return EXIT_FAILURE;
     }

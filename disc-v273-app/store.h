@@ -40,6 +40,11 @@ bool store_set_bt_codec(const char *codec);
 bool store_load_feeds_snapshot(pod_feed_list_t *out);
 bool store_list_podcast_meta(store_podcast_meta_t **out_arr, unsigned int *out_count);
 bool store_replace_podcasts_preserve_cache(const store_podcast_meta_t *items, unsigned int count);
+bool store_has_podcast_url(const char *feed_url);
+bool store_add_podcast(const char *id, const char *title, const char *feed_url,
+                       const pod_ep_t *initial_eps, unsigned int initial_ep_count);
+bool store_remove_podcast(const char *feed_url);
+bool store_reorder_podcast(unsigned int from_idx, unsigned int to_idx);
 bool store_save_feed_episodes(const char *feed_url, const char *feed_title,
                               const char *etag, const char *last_modified,
                               int64_t refreshed_at,
@@ -52,6 +57,7 @@ int store_find_episode_duration(const char *audio_url, const char *title);
 bool store_load_radios_snapshot(radio_cat_list_t *out);
 bool store_list_stations(store_station_t **out_arr, unsigned int *out_count);
 bool store_replace_stations(const store_station_t *items, unsigned int count);
+bool store_toggle_station_favorite(const char *category, const char *url, bool *is_fav_out);
 
 /* Breakpoints */
 bool store_get_breakpoint(const char *url, const char *title, const char *subtitle,
@@ -59,6 +65,14 @@ bool store_get_breakpoint(const char *url, const char *title, const char *subtit
 bool store_save_breakpoint(const char *url, const char *title, const char *subtitle,
                            int pos_sec, int dur_sec);
 bool store_clear_breakpoint(const char *url, const char *title, const char *subtitle);
+
+/* Podcast playlist */
+bool store_load_playlist_snapshot(playlist_list_t *out);
+bool store_playlist_toggle(const char *feed_title, const char *title,
+                           const char *audio_url, int duration_sec,
+                           bool *in_playlist_out);
+bool store_playlist_remove(const char *feed_title, const char *title, const char *audio_url);
+bool store_playlist_clear(void);
 
 /* Default built-in seeds (shared with rss_sync / TF card templates) */
 unsigned int store_default_podcast_count(void);

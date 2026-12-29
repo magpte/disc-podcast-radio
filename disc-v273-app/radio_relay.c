@@ -86,22 +86,23 @@ static void ring_close(radio_relay_t *r, int err)
     pthread_mutex_unlock(&r->mu);
 }
 
+static bool relay_pump_abort(void *ctx)
+{
+    radio_relay_t *r = ctx;
+    return atomic_load(&r->stop_flag) ||
+           (r->reader_abort_cb && r->reader_abort_cb(r->reader_abort_ctx));
+}
+
 static void sleep_interruptible(radio_relay_t *r, uint64_t ms)
 {
     uint64_t elapsed = 0;
-    while (elapsed < ms && !atomic_load(&r->stop_flag)) {
+    while (elapsed < ms && !relay_pump_abort(r)) {
         uint64_t step = ms - elapsed;
         if (step > 50) step = 50;
         struct timespec ts = {0, (long)(step * 1000000ULL)};
         nanosleep(&ts, NULL);
         elapsed += step;
     }
-}
-
-static bool relay_pump_abort(void *ctx)
-{
-    radio_relay_t *r = ctx;
-    return atomic_load(&r->stop_flag);
 }
 
 static void *hls_pump_main(void *arg)
@@ -118,15 +119,16 @@ static void *hls_pump_main(void *arg)
     uint8_t *aligned_out = NULL;
     size_t aligned_len = 0, aligned_cap = 0;
 
-    while (!atomic_load(&r->stop_flag)) {
+    while (!relay_pump_abort(r)) {
         bool progressed = false;
-        for (unsigned int i = 0; i < pl.seg_count && !atomic_load(&r->stop_flag); ++i) {
+        for (unsigned int i = 0; i < pl.seg_count && !relay_pump_abort(r); ++i) {
             if (pl.segments[i].seq < next_seq)
                 continue;
             rss_fetch_result_t seg_res;
-            int rc = rss_fetch_url(pl.segments[i].url, NULL, NULL, APP_USER_AGENT,
-                                   4U * 1024U * 1024U, 8L, &seg_res, &r->stop_flag);
-            if (atomic_load(&r->stop_flag)) {
+            int rc = rss_fetch_url_ex(pl.segments[i].url, NULL, NULL, APP_USER_AGENT,
+                                      4U * 1024U * 1024U, 5L, &seg_res, &r->stop_flag,
+                                      relay_pump_abort, r);
+            if (relay_pump_abort(r)) {
                 rss_fetch_result_free(&seg_res);
                 break;
             }
@@ -182,7 +184,7 @@ static void *hls_pump_main(void *arg)
             consec_err = 0;
             progressed = true;
         }
-        if (atomic_load(&r->stop_flag))
+        if (relay_pump_abort(r))
             break;
         if (pl.end_list && !progressed) {
             hls_playlist_free(&pl);
@@ -203,12 +205,13 @@ static void *hls_pump_main(void *arg)
                 sleep_interruptible(r, wait_ms);
         }
 
-        if (atomic_load(&r->stop_flag))
+        if (relay_pump_abort(r))
             break;
 
         rss_fetch_result_t pl_res;
-        int rc = rss_fetch_url(r->active_url, NULL, NULL, APP_USER_AGENT,
-                               512U * 1024U, 4L, &pl_res, &r->stop_flag);
+        int rc = rss_fetch_url_ex(r->active_url, NULL, NULL, APP_USER_AGENT,
+                                  512U * 1024U, 3L, &pl_res, &r->stop_flag,
+                                  relay_pump_abort, r);
         if (rc == RSS_OK && pl_res.body && pl_res.body_len > 0) {
             hls_playlist_t next_pl;
             if (hls_parse_playlist(pl_res.body, pl_res.body_len,
@@ -225,7 +228,7 @@ static void *hls_pump_main(void *arg)
                 app_logf("relay", "HLS playlist refresh failed (%d/%d), fast retry",
                          consec_err, RELAY_MAX_SEG_ERR);
             }
-        } else if (!atomic_load(&r->stop_flag)) {
+        } else if (!relay_pump_abort(r)) {
             consec_err++;
             pl_fetch_failed = true;
             app_logf("relay", "HLS playlist refresh failed (%d/%d), fast retry",
@@ -261,7 +264,7 @@ static void *direct_pump_main(void *arg)
     int reconnects = 0;
     const int max_reconnects = 8;
 
-    while (!atomic_load(&r->stop_flag)) {
+    while (!relay_pump_abort(r)) {
         if (!io) {
             if (reconnects >= max_reconnects) {
                 ring_close(r, STREAM_ERR_IO);
@@ -270,7 +273,7 @@ static void *direct_pump_main(void *arg)
             if (r->is_mp3 && r->silent_mp3_len > 0)
                 ring_push(r, r->silent_mp3, r->silent_mp3_len);
             sleep_interruptible(r, reconnects < 2 ? 500 : 1200);
-            if (atomic_load(&r->stop_flag))
+            if (relay_pump_abort(r))
                 break;
             reconnects++;
             if (stream_io_open(&io, r->active_url, true, relay_pump_abort, r) != STREAM_OK) {
@@ -301,7 +304,7 @@ static void *direct_pump_main(void *arg)
 
         stream_io_close(io);
         io = NULL;
-        if (atomic_load(&r->stop_flag))
+        if (relay_pump_abort(r))
             break;
         app_logf("relay", "Direct radio drop (rc=%d), reconnecting (%d/%d)", rc, reconnects + 1, max_reconnects);
     }
@@ -521,8 +524,6 @@ int radio_relay_start(const char *raw_url,
     char qt_hls[1024];
     if (hls_qingting_url(raw_url, qt_hls, sizeof(qt_hls))) {
         rc = start_hls_mode(r, qt_hls, NULL, abort_cb, abort_ctx);
-        if (rc == STREAM_OK)
-            app_logf("relay", "Qingting upgraded to HLS: %s -> %s", raw_url, r->active_url);
     }
     if (rc != STREAM_OK && util_url_looks_like_hls(raw_url)) {
         rc = start_hls_mode(r, raw_url, NULL, abort_cb, abort_ctx);
@@ -534,6 +535,9 @@ int radio_relay_start(const char *raw_url,
         radio_relay_destroy(r);
         return rc;
     }
+
+    r->reader_abort_cb = abort_cb;
+    r->reader_abort_ctx = abort_ctx;
 
     void *(*fn)(void *) = r->is_hls ? hls_pump_main : direct_pump_main;
     if (pthread_create(&r->pump_thread, NULL, fn, r) != 0) {
