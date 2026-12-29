@@ -5,20 +5,29 @@
 #include <stdint.h>
 
 #define DSEE_STAGE_HOP_FRAMES      128U
-#define DSEE_STAGE_OUT_MAX_FRAMES  1280U /* covers 512*2 + 128*2 carry output */
+#define DSEE_STAGE_OUT_MAX_FRAMES  2560U /* covers 512*4 + 128*4 carry output */
 #define DSEE_STAGE_VOICE_MIN_LEVEL 11    /* >=15.2kHz @ 44.1k / 16.5kHz @ 48k */
+#define DSEE_STAGE_STRONG_LEVEL    8     /* stock Sony strongest F76 level */
 
 typedef enum {
     DSEE_MODE_OFF   = 0,
     DSEE_MODE_F76   = 1, /* Stage 1: HEQ + F76 same-rate (wired + BT) */
     DSEE_MODE_HX_2X = 2, /* Stage 2: HEQ + F76 + F80 2x (wired only) */
+    DSEE_MODE_HX_4X = 3, /* Stage 2+: HEQ + F76 + F80 4x (wired only) */
 } dsee_mode_t;
 
 typedef enum {
     DSEE_PROFILE_OFF      = 0, /* off */
     DSEE_PROFILE_VOICE    = 1, /* auto F76 clamped to >= DSEE_STAGE_VOICE_MIN_LEVEL */
     DSEE_PROFILE_STANDARD = 2, /* stock Sony codebook auto level */
+    DSEE_PROFILE_STRONG   = 3, /* stock Sony strongest level (lv=8) */
 } dsee_profile_t;
+
+typedef enum {
+    DSEE_UPSAMPLE_OFF = 0,
+    DSEE_UPSAMPLE_2X  = 1,
+    DSEE_UPSAMPLE_4X  = 2,
+} dsee_upsample_t;
 
 typedef struct {
     dsee_mode_t user_mode;
@@ -40,7 +49,9 @@ int dsee_stage_clamp_mode(int mode);
 const char *dsee_stage_mode_name(dsee_mode_t mode);
 int dsee_stage_clamp_profile(int profile);
 const char *dsee_stage_profile_name(dsee_profile_t profile);
-dsee_mode_t dsee_stage_effective_user_mode(dsee_profile_t profile, bool upsample_2x);
+int dsee_stage_clamp_upsample(int upsample);
+const char *dsee_stage_upsample_name(dsee_upsample_t upsample);
+dsee_mode_t dsee_stage_effective_user_mode(dsee_profile_t profile, dsee_upsample_t upsample);
 
 /*
  * Plan decoder & output sample rates for a stream before opening audio_out.

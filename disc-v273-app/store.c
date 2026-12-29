@@ -748,30 +748,37 @@ int store_get_dsee_mode(void)
         return 0;
     char *ep = NULL;
     long v = strtol(buf, &ep, 10);
-    if (ep == buf || v < 0 || v > 2)
+    if (ep == buf || v < 0 || v > 3)
         return 0;
     return (int)v;
 }
 
 bool store_set_dsee_mode(int mode)
 {
-    int norm = (mode >= 0 && mode <= 2) ? mode : 0;
+    int norm = (mode >= 0 && mode <= 3) ? mode : 0;
     char buf[32];
     snprintf(buf, sizeof(buf), "%d", norm);
     return store_kv_set("dsee_mode", buf);
 }
 
-bool store_get_dsee_upsample(void)
+int store_get_dsee_upsample(void)
 {
-    char buf[16];
+    char buf[32];
     if (!store_kv_get("dsee_upsample", buf, sizeof(buf)) || !buf[0])
-        return false;
-    return strcmp(buf, "1") == 0;
+        return 0;
+    char *ep = NULL;
+    long v = strtol(buf, &ep, 10);
+    if (ep == buf || v < 0 || v > 2)
+        return 0;
+    return (int)v;
 }
 
-bool store_set_dsee_upsample(bool enable)
+bool store_set_dsee_upsample(int upsample)
 {
-    return store_kv_set("dsee_upsample", enable ? "1" : "0");
+    int norm = (upsample >= 0 && upsample <= 2) ? upsample : 0;
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%d", norm);
+    return store_kv_set("dsee_upsample", buf);
 }
 
 bool store_list_podcast_meta(store_podcast_meta_t **out_arr, unsigned int *out_count)

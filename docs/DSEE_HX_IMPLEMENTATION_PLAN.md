@@ -427,6 +427,22 @@ void dsee_stage_force_bypass(dsee_stage_t *st, const char *reason);
    - 宿主机 ASan/UBSan：`6/6` 套件全部 PASS（新增 `test_voice_profile_level_clamp` 覆盖 `AAC 64k` `8->11`、`AAC 48k + 2x` 组合、`reset` 保持 `lv=11` 且逐字节一致、`MP3 320k` 保持 `lv=13`、`22.05k 32k` 仍旁路、`g_level_override` 无泄漏；`test_store_rss` 覆盖 `dsee_upsample` 持久化）。
    - MIPS32r2 构建：`out/v273_tfcard/apps/podcast_radio/podcast_radio` = **`2,208,288 B`**（较上一提交 `+928 B`），`text=1,873,190 B`、`data=47,224 B`、`bss=1,211,376 B`、`dec=3,131,790 B`；新增/修改文件 0 警告；`GLIBC_2.28 <= 2.29` PASS；`DT_NEEDED` PASS。
 
+### Pop 音修复、`强力`（`lv=8`）与 `4x` 档位扩展及播放列表精简（2026-12-29）
+
+1. **晚间实机日志复核（`e:\DISC\log\native-player.log`，14:17–21:34）**：
+   - 下午与晚间累计 `40+` 分钟测试全程 **`0 XRUN`**；蓝牙 44.1 kHz 跨族播放 48 kHz 192k MP3（`dec=44100 out=44100 bt=1 lv=11`）稳定运行 10 分钟并在断连时无缝热切回有线 48 kHz；`AAC 64k` 在 `人声` 下稳在 `lv=11`、`标准` 为 `lv=8`，`320k MP3 (lv=12)` 与 `256k AAC (lv=14)` 保持原值。
+2. **Pop 音根因与修复**：
+   - `app.c`：新增 `dac_muted` 状态锁保护；在 `app_dac_set_mute(true)`、`app_dac_set_power(false)` 及 `app_dac_set_rate()` 变更采样率前先执行 CS43131 硬件静音并等待 `12 ms`（重复静音不重复等待）。
+   - `audio_out.c`：有线 `audio_out_close()` 先 `app_dac_set_mute(true)` 再 `pcm_close()`；`write_local()` 增加按采样率自适应 `~8 ms`（`rate / 125`）的 Q16 线性淡入斜坡（XRUN 重开也复位淡入）；`audio_out_open_ex()` 与 `audio_out_reset()` 将蓝牙起始增益设为 `0` 以沿现有 `384` 帧软淡入；有线支持 `4x -> 2x -> 1x -> 48k` 分级采样率回退。
+   - `player.c`：切曲进入 `run_play_job()` 前、暂停关闭 PCM 前、实时 Seek（含 `mp3` 字节偏移重开）前立即调用静音/关闭逻辑，消除欠载断流与硬切 Pop。
+3. **`强力` 档（纯原厂 `lv=8`）与 `4x` 升频（`176.4 / 192 kHz`）**：
+   - `dsee_stage.{h,c}`：新增 `DSEE_STAGE_STRONG_LEVEL = 8`、`DSEE_PROFILE_STRONG = 3`、`DSEE_UPSAMPLE_4X = 2`、`DSEE_MODE_HX_4X = 3`，并将 `DSEE_STAGE_OUT_MAX_FRAMES` 扩至 `2560U`（覆盖 `512×4 + 128×4`）；`强力` 同样先按自动码本确认 `f76 != 0` 后再强制 `lv=8`（不影响 `codebook_off` 流，且 `reset()` 保持 `st->level_override` 并立即恢复全局 `0`）。
+   - `store.{h,c}` / `backend.{h,c}` / `player.{h,c}`：`dsee_mode` 扩展为 `0..3`（`关 / 人声 / 标准 / 强力`），`dsee_upsample` 由 bool 改为 `0..2`（`关 / 2x / 4x`，兼容旧值 `"0"/"1"`）；`player.c` 支持 **`4x -> 2x -> f76 -> off`** 三级自动降级保护。
+   - `ui.c`：设置页「DSEE 增强」4 档（`关 / 人声 / 标准 / 强力`）、「DSEE 升频」3 档（`关 / 2x / 4x`）；播放页角标支持 `176.4k` / `192k`；播客播放列表去掉 `[离线] ` 前缀，已下载节目改用绿色 `COL_GREEN`（当前项保持 `COL_ACCENT`），与节目列表统一。
+4. **验证与产物**：
+   - 宿主机 ASan/UBSan：`6/6` 套件全部 PASS（新增 `4x` 176.4k/192k 分块 0-LSB、`4x` 蓝牙降级与 DAC 分级回退、`test_strong_profile_and_4x_flush` 1536 帧冲刷/复位/无泄漏，以及 `store_dsee_mode` `0..3` / `store_dsee_upsample` `0..2` 断言）。
+   - MIPS32r2 构建：`out/v273_tfcard/apps/podcast_radio/podcast_radio` = **`2,208,528 B`**（较上一提交 `+240 B`），`text=1,875,349 B`、`data=47,232 B`、`bss=1,211,376 B`、`dec=3,133,957 B`；新增/修改文件 0 警告；`GLIBC_2.28 <= 2.29` PASS；`DT_NEEDED` PASS。
+
 ---
 
 ## 5. 涉及文件清单与改动范围总表
@@ -484,4 +500,4 @@ void dsee_stage_force_bypass(dsee_stage_t *st, const char *reason);
 - [ ] 有线 CS43131 DAC 成功切换至 `88.2 / 96 kHz`，进度条、断点续播时间轴与实际听感严格一致
 - [ ] 并发后台限速下载播放 1 小时连续 0 XRUN，记录 CPU 占用、温升与续航变化
 - [ ] 播放中有线 ↔ 蓝牙热切换自动完成 `2× ↔ 1×` 降级/恢复，无爆音、无倍速、无崩溃
-- [x] UI 已接入方案 B 两行独立开关（`DSEE 增强: 关 / 人声 / 标准` + `DSEE 升频: 关 / 2x`）与播放页角标（`88.2k` / `96k` / `DSEE`）；待实机复听 `人声` / `人声 + 2x` 齿音改善效果
+- [x] UI 已接入两行独立开关（`DSEE 增强: 关 / 人声 / 标准 / 强力` + `DSEE 升频: 关 / 2x / 4x`）、播放页角标（`176.4k` / `192k` / `88.2k` / `96k` / `DSEE`）及播放列表去 `[离线]` 前缀；待实机验证 Pop 音消除、`强力` 与 `4x` 稳定度

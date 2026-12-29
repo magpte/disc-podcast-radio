@@ -37,8 +37,8 @@ void store_get_bt_codec(char *out, size_t out_sz);
 bool store_set_bt_codec(const char *codec);
 int store_get_dsee_mode(void);
 bool store_set_dsee_mode(int mode);
-bool store_get_dsee_upsample(void);
-bool store_set_dsee_upsample(bool enable);
+int store_get_dsee_upsample(void);
+bool store_set_dsee_upsample(int upsample);
 
 /* Podcasts & episodes */
 bool store_load_feeds_snapshot(pod_feed_list_t *out);

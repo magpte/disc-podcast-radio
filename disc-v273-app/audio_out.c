@@ -78,6 +78,8 @@ struct audio_out {
     unsigned int total_xruns;
     uint32_t bt_cur_gain_q16;
     bool bt_gain_init;
+    unsigned int local_fade_pos;
+    unsigned int local_fade_len;
     struct pcm *local;
     void *remote;
 };
@@ -266,10 +268,33 @@ static struct pcm *open_local(unsigned int rate)
 
 static int write_local(audio_out *out, const int32_t *frames, unsigned int count)
 {
+    int32_t ramped[512U * CHANNELS];
     unsigned int xrun_retries = 0;
     while (count) {
+        const int32_t *src = frames;
+        unsigned int chunk = count;
+        bool fading = (out->local_fade_pos < out->local_fade_len && out->local_fade_len > 0);
+        if (fading) {
+            if (chunk > 512U)
+                chunk = 512U;
+            unsigned int pos = out->local_fade_pos;
+            unsigned int len = out->local_fade_len;
+            for (unsigned int f = 0; f < chunk; ++f) {
+                size_t base = (size_t)f * CHANNELS;
+                if (pos < len) {
+                    uint32_t g_q16 = (uint32_t)(((uint64_t)(pos + 1U) * 65536ULL) / len);
+                    ramped[base]     = (int32_t)(((int64_t)frames[base] * (int64_t)g_q16) >> 16);
+                    ramped[base + 1] = (int32_t)(((int64_t)frames[base + 1] * (int64_t)g_q16) >> 16);
+                    pos++;
+                } else {
+                    ramped[base]     = frames[base];
+                    ramped[base + 1] = frames[base + 1];
+                }
+            }
+            src = ramped;
+        }
         out->write_calls++;
-        int written = pcm_writei(out->local, frames, count);
+        int written = pcm_writei(out->local, src, chunk);
         if (written == -EPIPE && xrun_retries++ < 2) {
             out->xrun_recoveries++;
             out->total_xruns++;
@@ -280,6 +305,7 @@ static int write_local(audio_out *out, const int32_t *frames, unsigned int count
                 app_logf("audio_out", "Local PCM XRUN reopen failed");
                 return -1;
             }
+            out->local_fade_pos = 0;
             app_logf("audio_out", "Local PCM XRUN (-EPIPE #%u), reopened hw:%u,%u in %llums",
                      out->total_xruns, local_card, local_device,
                      (unsigned long long)(audio_out_monotonic_ms() - t0));
@@ -293,9 +319,13 @@ static int write_local(audio_out *out, const int32_t *frames, unsigned int count
             out->zero_returns++;
             return 0;
         }
-        if ((unsigned int)written > count)
+        if ((unsigned int)written > chunk)
             return -1;
         out->pos_returns++;
+        if (fading) {
+            unsigned int next_pos = out->local_fade_pos + (unsigned int)written;
+            out->local_fade_pos = (next_pos > out->local_fade_len) ? out->local_fade_len : next_pos;
+        }
         frames += (unsigned int)written * CHANNELS;
         count -= (unsigned int)written;
     }
@@ -525,6 +555,8 @@ audio_out *audio_out_open_ex(unsigned int preferred_rate, audio_out_abort_fn abo
         if (out->remote) {
             out->rate = actual_rate;
             out->bluetooth = true;
+            out->bt_cur_gain_q16 = 0;
+            out->bt_gain_init = true;
             return out;
         }
         if (abort_cb && abort_cb(abort_ctx)) {
@@ -539,22 +571,46 @@ audio_out *audio_out_open_ex(unsigned int preferred_rate, audio_out_abort_fn abo
     pthread_mutex_unlock(&route_lock);
 
     unsigned int wired_rate = audio_out_supported_wired_rate(preferred_rate);
-    (void)app_dac_set_power(true);
-    if (app_dac_set_rate(wired_rate) != 0 && wired_rate != APP_AUDIO_RATE) {
-        wired_rate = APP_AUDIO_RATE;
-        (void)app_dac_set_rate(wired_rate);
+    unsigned int cands[4];
+    unsigned int ncand = 0;
+    cands[ncand++] = wired_rate;
+    if (wired_rate >= 176400U) {
+        cands[ncand++] = wired_rate / 2U;
+        cands[ncand++] = wired_rate / 4U;
+    } else if (wired_rate >= 88200U) {
+        cands[ncand++] = wired_rate / 2U;
     }
-    out->local = open_local(wired_rate);
-    if (!out->local && wired_rate != APP_AUDIO_RATE) {
-        wired_rate = APP_AUDIO_RATE;
-        (void)app_dac_set_rate(wired_rate);
-        out->local = open_local(wired_rate);
+    bool have_app = false;
+    for (unsigned int i = 0; i < ncand; ++i) {
+        if (cands[i] == APP_AUDIO_RATE) {
+            have_app = true;
+            break;
+        }
+    }
+    if (!have_app && ncand < 4U)
+        cands[ncand++] = APP_AUDIO_RATE;
+
+    (void)app_dac_set_power(true);
+    unsigned int chosen_rate = wired_rate;
+    for (unsigned int i = 0; i < ncand; ++i) {
+        unsigned int r = cands[i];
+        if (app_dac_set_rate(r) != 0)
+            continue;
+        out->local = open_local(r);
+        if (out->local) {
+            chosen_rate = r;
+            break;
+        }
     }
     if (!out->local) {
         free(out);
         return NULL;
     }
-    out->rate = wired_rate;
+    out->rate = chosen_rate;
+    out->local_fade_pos = 0;
+    out->local_fade_len = chosen_rate / 125U; /* ~8 ms soft fade-in */
+    if (out->local_fade_len < 64U)
+        out->local_fade_len = 64U;
     return out;
 }
 
@@ -606,7 +662,9 @@ int audio_out_reset(audio_out *out)
 {
     if (!out)
         return -1;
-    out->bt_gain_init = false;
+    out->bt_cur_gain_q16 = 0;
+    out->bt_gain_init = true;
+    out->local_fade_pos = 0;
     if (out->bluetooth) {
         (void)alsa.pcm_drop(out->remote);
         int r = alsa.pcm_prepare(out->remote);
@@ -680,6 +738,7 @@ void audio_out_close(audio_out *out)
         alsa.pcm_drop(out->remote);
         alsa.pcm_close(out->remote);
     } else {
+        (void)app_dac_set_mute(true);
         pcm_close(out->local);
     }
     free(out);
