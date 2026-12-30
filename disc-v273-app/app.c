@@ -53,6 +53,7 @@ static pthread_mutex_t state_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t dac_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t log_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool dac_powered;
+static bool dac_muted;
 static unsigned int dac_cur_rate = APP_AUDIO_RATE;
 static atomic_uint active_vol = APP_VOLUME_DEFAULT;
 static atomic_bool active_vol_is_bt = false;
@@ -457,6 +458,7 @@ void app_dac_mark_ready(unsigned int initial_rate)
 {
     pthread_mutex_lock(&dac_lock);
     dac_powered = (app.audio != NULL);
+    dac_muted = true;
     dac_cur_rate = initial_rate ? initial_rate : APP_AUDIO_RATE;
     pthread_mutex_unlock(&dac_lock);
     if (app.audio && app_volume_is_bluetooth())
@@ -488,7 +490,11 @@ int app_dac_set_power(bool powered)
         return 0;
     }
     if (!powered) {
-        (void)disc_hw_audio_set_mute(app.audio, 1);
+        if (!dac_muted) {
+            (void)disc_hw_audio_set_mute(app.audio, 1);
+            dac_muted = true;
+            usleep(50000);
+        }
         r = disc_hw_audio_set_power(app.audio, 0);
         if (r == 0)
             dac_powered = false;
@@ -497,6 +503,7 @@ int app_dac_set_power(bool powered)
         if (r == 0) {
             dac_powered = true;
             (void)disc_hw_audio_set_mute(app.audio, 1);
+            dac_muted = true;
             (void)app_apply_volume_nolock(app.audio, lv);
             if (dac_cur_rate != APP_AUDIO_RATE)
                 (void)disc_hw_audio_set_rate(app.audio, dac_cur_rate);
@@ -521,6 +528,11 @@ int app_dac_set_rate(unsigned int rate_hz)
         pthread_mutex_unlock(&dac_lock);
         return 0;
     }
+    if (!dac_muted) {
+        (void)disc_hw_audio_set_mute(app.audio, 1);
+        dac_muted = true;
+        usleep(50000);
+    }
     r = disc_hw_audio_set_rate(app.audio, rate_hz);
     if (r == 0)
         dac_cur_rate = rate_hz;
@@ -531,11 +543,16 @@ int app_dac_set_rate(unsigned int rate_hz)
 int app_dac_set_mute(bool muted)
 {
     pthread_mutex_lock(&dac_lock);
-    if (!app.audio || !dac_powered) {
+    if (!app.audio || !dac_powered || dac_muted == muted) {
         pthread_mutex_unlock(&dac_lock);
         return 0;
     }
     int r = disc_hw_audio_set_mute(app.audio, muted ? 1 : 0);
+    if (r == 0) {
+        dac_muted = muted;
+        if (muted)
+            usleep(50000);
+    }
     pthread_mutex_unlock(&dac_lock);
     return r;
 }

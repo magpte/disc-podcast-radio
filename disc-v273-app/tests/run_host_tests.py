@@ -353,6 +353,7 @@ def main():
             [os.path.join(build_dir, "test_mp3_hls"), base],
             [os.path.join(build_dir, "test_downloader"), tmp, base],
             [os.path.join(build_dir, "test_discover_pinyin"), tmp, base],
+            [os.path.join(build_dir, "test_dsee_stage")],
         ]
         for cmd in tests:
             print(f"=== Running {os.path.basename(cmd[0])} ===")

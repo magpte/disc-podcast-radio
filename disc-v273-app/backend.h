@@ -163,5 +163,10 @@ int backend_get_auto_sleep_sec(void);
 void backend_request_set_auto_sleep_sec(int sec);
 void backend_get_bt_codec(char *out, size_t out_sz);
 void backend_request_set_bt_codec(const char *codec);
+int backend_get_dsee_mode(void);
+void backend_request_set_dsee_mode(int mode);
+bool backend_get_dsee_upsample(void);
+void backend_request_set_dsee_upsample(bool enable);
+void backend_apply_route_dsee(bool bt_active);
 
 #endif

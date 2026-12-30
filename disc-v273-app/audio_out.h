@@ -16,6 +16,10 @@ unsigned int audio_out_supported_wired_rate(unsigned int src_rate);
 audio_out *audio_out_open(unsigned int rate);
 audio_out *audio_out_open_ex(unsigned int rate, audio_out_abort_fn abort_cb, void *abort_ctx);
 bool audio_out_is_bluetooth(const audio_out *out);
+bool audio_out_local_unmute_pending(const audio_out *out);
+void audio_out_trigger_fade_in(audio_out *out);
+/* Smoothly ramp BT audio down to zero and append trailing digital silence without dropping the A2DP stream. */
+void audio_out_soft_silence(audio_out *out, unsigned int silence_ms);
 unsigned int audio_out_get_rate(const audio_out *out);
 unsigned int audio_out_get_version(const audio_out *out);
 void audio_out_sync_version(audio_out *out);

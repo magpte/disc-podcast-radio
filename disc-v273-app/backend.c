@@ -2,6 +2,7 @@
 
 #include "app.h"
 #include "downloader.h"
+#include "dsee_stage.h"
 #include "player.h"
 #include "pod_discover.h"
 #include "rss_sync.h"
@@ -43,6 +44,8 @@ static char g_pl_cur_url[512];
 static char g_pl_cur_title[160];
 static char g_pl_cur_feed[64];
 static atomic_int g_auto_sleep_sec = 60;
+static atomic_int g_dsee_mode = 0;
+static atomic_bool g_dsee_upsample = false;
 static pthread_mutex_t g_bt_codec_lock = PTHREAD_MUTEX_INITIALIZER;
 static char g_bt_codec[16] = "sbc";
 
@@ -244,6 +247,7 @@ int backend_start(void)
     (void)rss_sync_start(on_catalog_updated);
     (void)pod_discover_start();
     g_backend_started = true;
+    backend_apply_route_dsee(app_volume_is_bluetooth());
     app_logf("backend", "In-process backend v%s started (feeds=%u radio_cats=%u)",
              APP_VERSION, g_feeds.count, g_radios.count);
     return 0;
@@ -735,4 +739,43 @@ void backend_request_set_bt_codec(const char *codec)
     util_copy_str(g_bt_codec, sizeof(g_bt_codec), norm);
     pthread_mutex_unlock(&g_bt_codec_lock);
     (void)store_set_bt_codec(norm);
+}
+
+int backend_get_dsee_mode(void)
+{
+    return atomic_load(&g_dsee_mode);
+}
+
+void backend_request_set_dsee_mode(int mode)
+{
+    int norm = dsee_stage_clamp_profile(mode);
+    atomic_store(&g_dsee_mode, norm);
+    player_set_dsee_mode(norm);
+    (void)store_set_dsee_mode(norm);
+}
+
+bool backend_get_dsee_upsample(void)
+{
+    return atomic_load(&g_dsee_upsample);
+}
+
+void backend_request_set_dsee_upsample(bool enable)
+{
+    atomic_store(&g_dsee_upsample, enable);
+    player_set_dsee_upsample(enable);
+    (void)store_set_dsee_upsample(enable);
+}
+
+void backend_apply_route_dsee(bool bt_active)
+{
+    int mode = DSEE_PROFILE_STANDARD;
+    bool upsample = !bt_active;
+    atomic_store(&g_dsee_mode, mode);
+    atomic_store(&g_dsee_upsample, upsample);
+    player_set_dsee_mode(mode);
+    player_set_dsee_upsample(upsample);
+    if (g_backend_started && !app_exiting()) {
+        (void)store_set_dsee_mode(mode);
+        (void)store_set_dsee_upsample(upsample);
+    }
 }

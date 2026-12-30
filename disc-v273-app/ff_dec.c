@@ -42,6 +42,7 @@ _Static_assert(offsetof(AVFormatContext, opaque) == 1320, "AVFormatContext.opaqu
 _Static_assert(offsetof(AVFormatContext, io_open) == 1352, "AVFormatContext.io_open mismatch");
 _Static_assert(offsetof(AVFormatContext, io_close) == 1356, "AVFormatContext.io_close mismatch");
 _Static_assert(offsetof(AVStream, codecpar) == 176, "AVStream.codecpar mismatch");
+_Static_assert(offsetof(AVCodecParameters, bit_rate) == 24, "AVCodecParameters.bit_rate mismatch");
 _Static_assert(offsetof(AVFrame, nb_samples) == 76, "AVFrame.nb_samples mismatch");
 _Static_assert(offsetof(AVFrame, format) == 80, "AVFrame.format mismatch");
 _Static_assert(offsetof(AVFrame, sample_rate) == 232, "AVFrame.sample_rate mismatch");
@@ -153,6 +154,7 @@ struct ff_dec {
     int src_channels;
     int64_t src_layout;
     int src_fmt;
+    int bit_rate;
     int duration_sec;
     int64_t total_bytes;
 
@@ -160,6 +162,8 @@ struct ff_dec {
     unsigned int stage_cap;
     unsigned int stage_pos;
     unsigned int stage_len;
+    unsigned int discard_ms;
+    unsigned int discard_frames;
 
     uint64_t open_connect_ms;
     uint64_t open_first_byte_ms;
@@ -529,6 +533,9 @@ ff_dec_status_t ff_dec_open_io(ff_dec_t **out, stream_io_t *io, const char *hint
     dec->src_rate = dec->dec_ctx->sample_rate;
     dec->src_channels = dec->dec_ctx->channels;
     dec->src_fmt = dec->dec_ctx->sample_fmt;
+    dec->bit_rate = 0;
+    if (st->codecpar && st->codecpar->bit_rate > 0 && st->codecpar->bit_rate <= 10000000LL)
+        dec->bit_rate = (int)st->codecpar->bit_rate;
 
     if (dec->fmt_ctx->duration > 0) {
         dec->duration_sec = (int)(dec->fmt_ctx->duration / AV_TIME_BASE);
@@ -554,6 +561,7 @@ ff_dec_status_t ff_dec_open_io(ff_dec_t **out, stream_io_t *io, const char *hint
         info->src_rate = dec->src_rate;
         info->src_channels = dec->src_channels;
         info->src_fmt = dec->src_fmt;
+        info->bit_rate = dec->bit_rate;
         info->dst_rate = dec->dst_rate;
         info->duration_sec = dec->duration_sec;
         info->seekable = dec->seekable;
@@ -687,6 +695,14 @@ static ff_dec_status_t convert_frame_to_stage(ff_dec_t *dec, const AVFrame *fram
     return FFDEC_OK;
 }
 
+void ff_dec_set_discard_ms(ff_dec_t *dec, unsigned int ms)
+{
+    if (!dec)
+        return;
+    dec->discard_ms = ms;
+    dec->discard_frames = 0;
+}
+
 ff_dec_status_t ff_dec_read(ff_dec_t *dec, int32_t *pcm_out,
                             unsigned int max_frames, unsigned int *frames_out)
 {
@@ -695,6 +711,12 @@ ff_dec_status_t ff_dec_read(ff_dec_t *dec, int32_t *pcm_out,
     if (!dec || !pcm_out || max_frames == 0)
         return FFDEC_ERR_IO;
 
+    if (dec->discard_ms > 0) {
+        unsigned int rate = (dec->dst_rate > 0) ? (unsigned int)dec->dst_rate : (unsigned int)FFDEC_DST_RATE;
+        dec->discard_frames = (unsigned int)(((uint64_t)dec->discard_ms * (uint64_t)rate) / 1000ULL);
+        dec->discard_ms = 0;
+    }
+
     unsigned int written = 0;
     while (written < max_frames) {
         if (ff_aborted(dec))
@@ -702,6 +724,12 @@ ff_dec_status_t ff_dec_read(ff_dec_t *dec, int32_t *pcm_out,
 
         if (dec->stage_pos < dec->stage_len) {
             unsigned int avail = dec->stage_len - dec->stage_pos;
+            if (dec->discard_frames > 0) {
+                unsigned int drop = (avail < dec->discard_frames) ? avail : dec->discard_frames;
+                dec->stage_pos += drop;
+                dec->discard_frames -= drop;
+                continue;
+            }
             unsigned int take = max_frames - written;
             if (take > avail)
                 take = avail;
@@ -856,6 +884,8 @@ ff_dec_status_t ff_dec_seek(ff_dec_t *dec, int64_t target_ms, int64_t *actual_ms
     dec->swr_flushed = false;
     dec->stage_pos = 0;
     dec->stage_len = 0;
+    dec->discard_ms = 120U;
+    dec->discard_frames = 0;
     if (dec->swr)
         ff.swr_free(&dec->swr);
 

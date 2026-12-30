@@ -4,6 +4,7 @@
 #include "backend.h"
 #include "disc_hw.h"
 #include "discover_ui.h"
+#include "dsee_stage.h"
 #include "player.h"
 #include "status_bar.h"
 #include "version.h"
@@ -220,6 +221,8 @@ static lv_obj_t *set_vol_lbl;
 static lv_obj_t *set_bri_lbl;
 static lv_obj_t *set_sleep_lbl;
 static lv_obj_t *set_bt_codec_lbl;
+static lv_obj_t *set_dsee_lbl;
+static lv_obj_t *set_dsee_up_lbl;
 static lv_obj_t *set_dl_limit_lbl;
 static unsigned int cur_brightness = 60;
 static const int auto_sleep_presets[] = {30, 60, 0};
@@ -1088,6 +1091,8 @@ void ui_on_wireless_event(bool is_bt, const char *tag, const char *rest)
 
     if (scr_home && lv_scr_act() == scr_home)
         update_home();
+    else if (scr_settings && lv_scr_act() == scr_settings)
+        update_settings_labels();
 }
 
 static void feed_drag_reset_visuals(void)
@@ -2053,6 +2058,24 @@ static void set_bt_codec_toggle(lv_event_t *e)
     }
 }
 
+static void set_dsee_delta(lv_event_t *e)
+{
+    int delta = (int)(intptr_t)lv_event_get_user_data(e);
+    int cur = backend_get_dsee_mode();
+    int next = (cur + delta) % 4;
+    if (next < 0)
+        next += 4;
+    backend_request_set_dsee_mode(next);
+    update_settings_labels();
+}
+
+static void set_dsee_upsample_toggle(lv_event_t *e)
+{
+    (void)e;
+    backend_request_set_dsee_upsample(!backend_get_dsee_upsample());
+    update_settings_labels();
+}
+
 static void format_dl_limit(int kbps, char *buf, size_t sz)
 {
     if (!buf || sz == 0)
@@ -2105,7 +2128,7 @@ static void show_about(lv_event_t *e)
     char fw[32];
     read_fw_version(fw, sizeof(fw));
     char msg[160];
-    snprintf(msg, sizeof(msg), "播客收音机 v%s\n固件版本: %s\n音频引擎: FFmpeg 4.2 / 原生直通\n数据目录: TF 卡 apps/", APP_VERSION, fw);
+    snprintf(msg, sizeof(msg), "播客收音机 v%s\n固件版本: %s\n音频引擎: FFmpeg 4.2 / DSEE HX\n数据目录: TF 卡 apps/", APP_VERSION, fw);
     show_info_modal("关于", msg);
 }
 
@@ -2138,6 +2161,24 @@ static void update_settings_labels(void)
         char codec[16];
         backend_get_bt_codec(codec, sizeof(codec));
         set_label_if_changed(set_bt_codec_lbl, (strcasecmp(codec, "aac") == 0) ? "AAC" : "SBC");
+    }
+    if (set_dsee_lbl) {
+        int dm = backend_get_dsee_mode();
+        const char *dtxt = (dm == DSEE_PROFILE_STRONG) ? "强力"
+                         : ((dm == DSEE_PROFILE_STANDARD) ? "标准"
+                         : ((dm == DSEE_PROFILE_VOICE) ? "人声" : "关"));
+        lv_color_t dcol = (dm == DSEE_PROFILE_STRONG) ? lv_color_hex(0xFF7A45)
+                        : ((dm == DSEE_PROFILE_STANDARD) ? COL_ACCENT
+                        : ((dm == DSEE_PROFILE_VOICE) ? COL_GREEN : COL_MUTED));
+        set_label_if_changed(set_dsee_lbl, dtxt);
+        lv_obj_set_style_text_color(set_dsee_lbl, dcol, 0);
+    }
+    if (set_dsee_up_lbl) {
+        int dm = backend_get_dsee_mode();
+        bool up = backend_get_dsee_upsample();
+        set_label_if_changed(set_dsee_up_lbl, up ? "2x" : "关");
+        lv_obj_set_style_text_color(set_dsee_up_lbl,
+                                    (up && dm != DSEE_PROFILE_OFF) ? COL_ACCENT : COL_MUTED, 0);
     }
     if (set_dl_limit_lbl) {
         char lbuf[16];
@@ -2277,12 +2318,35 @@ static void update_nowplaying(void)
         lv_obj_set_style_bg_color(np_badge_pill, is_bt ? lv_color_hex(0x182A44) : lv_color_hex(0x2E2417), 0);
         lv_obj_set_style_border_color(np_badge_pill, vol_col, 0);
     } else {
-        if (is_pod && backend_is_playlist_loop_active())
+        bool show_dsee = snap.dsee_active &&
+                         (snap.state == PLAYER_PLAYING || snap.state == PLAYER_PAUSED);
+        if (show_dsee) {
+            bool is_2x = (snap.dsee_eff_mode == DSEE_MODE_HX_2X &&
+                          (snap.out_rate == 88200U || snap.out_rate == 96000U));
+            const char *btxt;
+            if (is_2x) {
+                const char *src = (is_pod && backend_is_playlist_loop_active()) ? "循环"
+                                : (is_pod ? "播客" : "电台");
+                const char *rtxt = (snap.out_rate == 88200U) ? "88.2k" : "96k";
+                char bbuf[32];
+                snprintf(bbuf, sizeof(bbuf), "%s · %s", src, rtxt);
+                set_label_if_changed(np_badge_lbl, bbuf);
+            } else {
+                if (is_pod && backend_is_playlist_loop_active())
+                    btxt = "循环 · DSEE";
+                else if (snap.bt_active)
+                    btxt = "蓝牙 · DSEE";
+                else
+                    btxt = is_pod ? "播客 · DSEE" : "电台 · DSEE";
+                set_label_if_changed(np_badge_lbl, btxt);
+            }
+        } else if (is_pod && backend_is_playlist_loop_active()) {
             set_label_if_changed(np_badge_lbl, snap.bt_active ? "列表循环 · 蓝牙" : "列表循环 · 本机");
-        else if (snap.bt_active)
+        } else if (snap.bt_active) {
             set_label_if_changed(np_badge_lbl, is_pod ? "播客 · 蓝牙" : "电台 · 蓝牙");
-        else
+        } else {
             set_label_if_changed(np_badge_lbl, is_pod ? "播客 · 本机" : "电台 · 本机");
+        }
         lv_color_t badge_col = is_pod ? COL_ACCENT : COL_GREEN;
         lv_obj_set_style_text_color(np_badge_lbl, badge_col, 0);
         lv_obj_set_style_bg_color(np_badge_pill, is_pod ? lv_color_hex(0x272017) : lv_color_hex(0x162A22), 0);
@@ -2827,11 +2891,8 @@ static void render_playlist_ex(bool keep_scroll)
         lv_label_set_long_mode(lbl, LV_LABEL_LONG_WRAP);
         lv_obj_set_style_text_font(lbl, font_sm, 0);
         lv_obj_set_style_text_line_space(lbl, 1, 0);
-        lv_obj_set_style_text_color(lbl, is_cur ? COL_ACCENT : lv_color_white(), 0);
-        if (it->downloaded)
-            lv_label_set_text_fmt(lbl, "[离线] %s", it->title);
-        else
-            lv_label_set_text(lbl, it->title);
+        lv_obj_set_style_text_color(lbl, is_cur ? COL_ACCENT : (it->downloaded ? COL_GREEN : lv_color_white()), 0);
+        lv_label_set_text(lbl, it->title);
         if (pl_vscroll_count < PL_PAGE_SIZE) {
             pl_clips[pl_vscroll_count] = clip;
             pl_lbls[pl_vscroll_count] = lbl;
@@ -3850,6 +3911,24 @@ static void build_settings(void)
     lv_obj_set_style_text_font(set_bt_codec_lbl, font_sm, 0);
     lv_obj_set_style_text_color(set_bt_codec_lbl, COL_BT_BLUE, 0);
     make_round_btn(bc, "+", 32, COL_PANEL, COL_BORDER, font_md, set_bt_codec_toggle, NULL);
+
+    lv_obj_t *ds = make_set_row(set_list, "DSEE 增强", 54);
+    make_round_btn(ds, "-", 32, COL_PANEL, COL_BORDER, font_md, set_dsee_delta, (void *)(intptr_t)(-1));
+    set_dsee_lbl = lv_label_create(ds);
+    lv_obj_set_width(set_dsee_lbl, 64);
+    lv_obj_set_style_text_align(set_dsee_lbl, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_font(set_dsee_lbl, font_sm, 0);
+    lv_obj_set_style_text_color(set_dsee_lbl, COL_MUTED, 0);
+    make_round_btn(ds, "+", 32, COL_PANEL, COL_BORDER, font_md, set_dsee_delta, (void *)(intptr_t)1);
+
+    lv_obj_t *du = make_set_row(set_list, "DSEE 升频", 54);
+    make_round_btn(du, "-", 32, COL_PANEL, COL_BORDER, font_md, set_dsee_upsample_toggle, NULL);
+    set_dsee_up_lbl = lv_label_create(du);
+    lv_obj_set_width(set_dsee_up_lbl, 56);
+    lv_obj_set_style_text_align(set_dsee_up_lbl, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_font(set_dsee_up_lbl, font_sm, 0);
+    lv_obj_set_style_text_color(set_dsee_up_lbl, COL_MUTED, 0);
+    make_round_btn(du, "+", 32, COL_PANEL, COL_BORDER, font_md, set_dsee_upsample_toggle, NULL);
 
     lv_obj_t *lim = make_set_row(set_list, "边播限速", 54);
     make_round_btn(lim, "-", 32, COL_PANEL, COL_BORDER, font_md, set_dl_limit_delta, (void *)(intptr_t)(-1));
