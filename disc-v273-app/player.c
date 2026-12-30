@@ -521,12 +521,7 @@ static void reset_or_reopen_audio_out(audio_out **out_ptr)
 {
     if (!*out_ptr)
         return;
-    if (!audio_out_is_bluetooth(*out_ptr)) {
-        audio_out_close(*out_ptr);
-        *out_ptr = NULL;
-        return;
-    }
-    audio_out_soft_silence(*out_ptr, 50U);
+    audio_out_soft_silence(*out_ptr, audio_out_is_bluetooth(*out_ptr) ? 50U : 20U);
 }
 
 typedef struct {
@@ -933,25 +928,19 @@ static void run_play_job(play_job_t *job, audio_out **out_ptr,
                         store_save_breakpoint(job->orig_url, job->title, job->subtitle, (int)(pms / 1000), job->dur_sec);
                     }
                     if (*out_ptr) {
-                        if (audio_out_is_bluetooth(*out_ptr)) {
-                            audio_out_soft_silence(*out_ptr, 50U);
-                        } else {
-                            (void)app_dac_set_mute(true);
-                            audio_out_close(*out_ptr);
-                            *out_ptr = NULL;
-                        }
+                        audio_out_soft_silence(*out_ptr, audio_out_is_bluetooth(*out_ptr) ? 50U : 20U);
                     } else {
                         (void)app_dac_set_mute(true);
                     }
                 }
-                if (*out_ptr && audio_out_is_bluetooth(*out_ptr) &&
+                if (*out_ptr &&
                     (audio_out_get_version(*out_ptr) != audio_out_route_version() ||
                      (player_monotonic_ms() - pause_start_ms) >= 15000ULL)) {
                     audio_out_close(*out_ptr);
                     *out_ptr = NULL;
                 }
-                if (!audio_out_bluetooth_active() && app_dac_is_powered() &&
-                    (player_monotonic_ms() - pause_start_ms) >= 5000ULL) {
+                if (!*out_ptr && !audio_out_bluetooth_active() && app_dac_is_powered() &&
+                    (player_monotonic_ms() - pause_start_ms) >= 20000ULL) {
                     (void)app_dac_set_power(false);
                 }
                 if (atomic_exchange(&seek_flag, false) && is_podcast) {
@@ -1382,12 +1371,6 @@ static void run_play_job(play_job_t *job, audio_out **out_ptr,
                         break;
                     }
                 } else {
-                    if (app.audio) {
-                        (void)app_dac_set_power(true);
-                        (void)app_dac_set_rate(out_rate);
-                        (void)app_apply_volume(app.audio, app_get_local_volume());
-                        (void)app_dac_set_mute(false);
-                    }
                     if (player_sync_output_pipeline(out_ptr, job->gen, fdec, &finfo, use_legacy_so,
                                                     preferred_rate, dsee, runtime_cap_mode, &pipe)) {
                         out_rate = pipe.out_rate;
@@ -1459,12 +1442,6 @@ written_ok:
                         if (*out_ptr) {
                             audio_out_close(*out_ptr);
                             *out_ptr = NULL;
-                        }
-                        if (!audio_out_bluetooth_active() && app.audio) {
-                            (void)app_dac_set_power(true);
-                            (void)app_dac_set_rate(out_rate);
-                            (void)app_apply_volume(app.audio, app_get_volume());
-                            (void)app_dac_set_mute(false);
                         }
                         if (++pace_recoveries == 1) {
                             if (!player_sync_output_pipeline(out_ptr, job->gen, fdec, &finfo, use_legacy_so,
@@ -1657,12 +1634,7 @@ written_ok:
         }
 
         if (*out_ptr) {
-            if (audio_out_is_bluetooth(*out_ptr)) {
-                audio_out_soft_silence(*out_ptr, 50U);
-            } else {
-                audio_out_close(*out_ptr);
-                *out_ptr = NULL;
-            }
+            audio_out_soft_silence(*out_ptr, audio_out_is_bluetooth(*out_ptr) ? 50U : 20U);
         }
 
         if (fdec)
@@ -1700,7 +1672,7 @@ static void *play_worker_main(void *arg)
 {
     (void)arg;
     audio_out *shared_out = NULL;
-    uint64_t bt_idle_since_ms = 0;
+    uint64_t out_idle_since_ms = 0;
     dsee_stage_t *shared_dsee = dsee_stage_create();
     int32_t *dsee_out_buf = malloc(DSEE_STAGE_OUT_MAX_FRAMES * PCM_CHANNELS * sizeof(int32_t));
     if (!shared_dsee || !dsee_out_buf) {
@@ -1715,20 +1687,15 @@ static void *play_worker_main(void *arg)
         play_job_t *job = NULL;
         pthread_mutex_lock(&job_lock);
         while (!pending_job && !atomic_load(&shutdown_flag)) {
-            if (shared_out && !audio_out_is_bluetooth(shared_out)) {
-                audio_out_close(shared_out);
-                shared_out = NULL;
-                bt_idle_since_ms = 0;
-                (void)app_dac_set_mute(true);
-            } else if (shared_out && audio_out_is_bluetooth(shared_out)) {
-                if (bt_idle_since_ms == 0)
-                    bt_idle_since_ms = player_monotonic_ms();
-                bool bt_route_stale = (audio_out_get_version(shared_out) != audio_out_route_version());
-                bool bt_idle_expired = (player_monotonic_ms() - bt_idle_since_ms >= 15000ULL);
-                if (bt_route_stale || bt_idle_expired) {
+            if (shared_out) {
+                if (out_idle_since_ms == 0)
+                    out_idle_since_ms = player_monotonic_ms();
+                bool route_stale = (audio_out_get_version(shared_out) != audio_out_route_version());
+                bool idle_expired = (player_monotonic_ms() - out_idle_since_ms >= 15000ULL);
+                if (route_stale || idle_expired) {
                     audio_out *to_close = shared_out;
                     shared_out = NULL;
-                    bt_idle_since_ms = 0;
+                    out_idle_since_ms = 0;
                     pthread_mutex_unlock(&job_lock);
                     audio_out_close(to_close);
                     pthread_mutex_lock(&job_lock);
@@ -1770,11 +1737,11 @@ static void *play_worker_main(void *arg)
         if (!job)
             continue;
         if (job->gen == atomic_load(&active_gen) && !atomic_load(&shutdown_flag)) {
-            bt_idle_since_ms = 0;
+            out_idle_since_ms = 0;
             run_play_job(job, &shared_out, shared_dsee, dsee_out_buf);
-            if (shared_out && audio_out_is_bluetooth(shared_out)) {
-                audio_out_soft_silence(shared_out, 50U);
-                bt_idle_since_ms = player_monotonic_ms();
+            if (shared_out) {
+                audio_out_soft_silence(shared_out, audio_out_is_bluetooth(shared_out) ? 50U : 20U);
+                out_idle_since_ms = player_monotonic_ms();
             }
             downloader_set_playback_active(false);
             if (atomic_load(&active_gen) == job->gen) {

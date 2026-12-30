@@ -107,6 +107,7 @@ static void *audio_init_worker(void *arg)
         app_logf("main", "disc_hw_audio_open(48000) failed: %s", strerror(-r));
     } else {
         unsigned int att = app_volume_to_attenuation(st->initial_volume);
+        (void)disc_hw_audio_set_mute(session, 1);
         (void)disc_hw_audio_set_attenuation(session, att, att);
     }
     st->session = session;
@@ -410,6 +411,8 @@ cleanup:
         }
         close(fb);
 
+        (void)app_dac_set_mute(true);
+        (void)app_dac_set_power(false);
         disc_hw_audio_close(app.audio);
         app.audio = NULL;
 

@@ -29,6 +29,8 @@
 #define BT_CLOSE_DRAIN_MS 320ULL
 #define BT_SOFT_SILENCE_TIMEOUT_MS 200ULL
 #define BT_SCALE_CHUNK 512U
+#define LOCAL_CLOSE_DRAIN_MS 220ULL
+#define LOCAL_MUTE_SETTLE_US 60000U
 
 /* Perceptual BT curve: v=0 mute, v=1..120 spans -40.0 dB .. 0.0 dB (~0.336 dB/step), max 1.0 (zero clipping) */
 static const uint32_t bt_gain_q16[APP_VOLUME_MAX + 1] = {
@@ -101,6 +103,18 @@ struct audio_out {
     bool bt_sil_quit;
     uint64_t bt_sil_started_ms;
     bool local_unmute_pending;
+    bool local_first_write;
+    bool local_playing;
+    int32_t local_last_sample[CHANNELS];
+    uint64_t local_sil_started_ms;
+    pthread_mutex_t local_io_lock;
+    pthread_cond_t local_io_cond;
+    pthread_t local_sil_thread;
+    bool local_sync_inited;
+    bool local_io_cond_mono;
+    bool local_sil_running;
+    bool local_sil_active;
+    bool local_sil_quit;
     unsigned int local_fade_pos;
     unsigned int local_fade_len;
     struct pcm *local;
@@ -290,36 +304,141 @@ static struct pcm *open_local(unsigned int rate)
     return open_local_impl(rate, true);
 }
 
+static int local_write_chunk(audio_out *out, const int32_t *src, unsigned int frames)
+{
+    int written = pcm_writei(out->local, src, frames);
+    if (written == 0 && out->local_first_write) {
+        out->local_first_write = false;
+        return (int)frames;
+    }
+    if (written > 0)
+        out->local_first_write = false;
+    return written;
+}
+
+static void *local_sil_thread_main(void *arg)
+{
+    audio_out *out = arg;
+    int32_t zeros[512U * CHANNELS];
+    memset(zeros, 0, sizeof(zeros));
+
+    pthread_mutex_lock(&out->local_io_lock);
+    while (!out->local_sil_quit) {
+        if (!out->local_sil_active || !out->local || out->local_unmute_pending) {
+            pthread_cond_wait(&out->local_io_cond, &out->local_io_lock);
+            continue;
+        }
+        if (audio_out_route_version() != out->version) {
+            out->local_sil_active = false;
+            continue;
+        }
+        struct snd_pcm_status st;
+        memset(&st, 0, sizeof(st));
+        int sr = ioctl(pcm_get_file_descriptor(out->local), SNDRV_PCM_IOCTL_STATUS, &st);
+        if (sr == 0 && st.state == SNDRV_PCM_STATE_RUNNING && st.avail >= 512U) {
+            unsigned int todo = st.avail > 512U ? 512U : (unsigned int)st.avail;
+            int wr = local_write_chunk(out, zeros, todo);
+            if (wr > 0)
+                continue;
+            if (wr == -EPIPE) {
+                out->local_sil_active = false;
+                continue;
+            }
+        } else if (sr == 0 && (st.state == SNDRV_PCM_STATE_XRUN ||
+                               st.state == SNDRV_PCM_STATE_DISCONNECTED)) {
+            out->local_sil_active = false;
+            continue;
+        }
+        struct timespec ts;
+        clock_gettime(out->local_io_cond_mono ? CLOCK_MONOTONIC : CLOCK_REALTIME, &ts);
+        ts.tv_nsec += 10000000L;
+        if (ts.tv_nsec >= 1000000000L) {
+            ts.tv_sec += 1;
+            ts.tv_nsec -= 1000000000L;
+        }
+        (void)pthread_cond_timedwait(&out->local_io_cond, &out->local_io_lock, &ts);
+    }
+    pthread_mutex_unlock(&out->local_io_lock);
+    return NULL;
+}
+
+static void local_sil_pause(audio_out *out)
+{
+    if (!out || !out->local_sil_running)
+        return;
+    pthread_mutex_lock(&out->local_io_lock);
+    out->local_sil_active = false;
+    pthread_cond_signal(&out->local_io_cond);
+    pthread_mutex_unlock(&out->local_io_lock);
+}
+
+static void local_sil_start(audio_out *out)
+{
+    if (!out || !out->local_sil_running)
+        return;
+    pthread_mutex_lock(&out->local_io_lock);
+    if (!out->local_sil_quit) {
+        out->local_sil_active = true;
+        pthread_cond_signal(&out->local_io_cond);
+    }
+    pthread_mutex_unlock(&out->local_io_lock);
+}
+
+static int local_prime_and_unmute(audio_out *out)
+{
+    int32_t zeros[512U * CHANNELS];
+    memset(zeros, 0, sizeof(zeros));
+    unsigned int prime_left = (out->rate / 50U) * 6U;
+    if (prime_left < 2048U)
+        prime_left = 2048U;
+    unsigned int retries = 0;
+    while (prime_left > 0) {
+        unsigned int n = prime_left > 512U ? 512U : prime_left;
+        int pw = local_write_chunk(out, zeros, n);
+        if (pw < 0) {
+            if (pw == -EPIPE && retries++ < 2U) {
+                pcm_close(out->local);
+                out->local = open_local_impl(out->rate, false);
+                if (!out->local)
+                    return -1;
+                out->local_first_write = true;
+                prime_left = (out->rate / 50U) * 6U;
+                if (prime_left < 2048U)
+                    prime_left = 2048U;
+                continue;
+            }
+            return -1;
+        }
+        if (pw == 0)
+            break;
+        prime_left -= (unsigned int)pw;
+    }
+    usleep(30000);
+    (void)app_dac_set_mute(false);
+    unsigned int tail_left = (out->rate / 50U) * 2U;
+    if (tail_left < 512U)
+        tail_left = 512U;
+    while (tail_left > 0) {
+        unsigned int n = tail_left > 512U ? 512U : tail_left;
+        int tw = local_write_chunk(out, zeros, n);
+        if (tw < 0)
+            break;
+        if (tw == 0)
+            break;
+        tail_left -= (unsigned int)tw;
+    }
+    out->local_unmute_pending = false;
+    out->local_fade_pos = 0;
+    return 0;
+}
+
 static int write_local(audio_out *out, const int32_t *frames, unsigned int count)
 {
+    local_sil_pause(out);
     int32_t ramped[512U * CHANNELS];
     if (out->local_unmute_pending) {
-        /* Prime ~60 ms of silence to start I2S DMA/BCLK/LRCLK before unmuting CS43131. */
-        memset(ramped, 0, sizeof(ramped));
-        unsigned int prime_left = (out->rate / 50U) * 3U;
-        if (prime_left < 512U)
-            prime_left = 512U;
-        while (prime_left > 0) {
-            unsigned int n = prime_left > 512U ? 512U : prime_left;
-            int pw = pcm_writei(out->local, ramped, n);
-            if (pw < 0) {
-                if (pw == -EPIPE) {
-                    pcm_close(out->local);
-                    out->local = open_local_impl(out->rate, false);
-                    if (!out->local)
-                        return -1;
-                    continue;
-                }
-                return -1;
-            }
-            if (pw == 0)
-                break;
-            prime_left -= (unsigned int)pw;
-        }
-        usleep(15000);
-        (void)app_dac_set_mute(false);
-        out->local_unmute_pending = false;
-        out->local_fade_pos = 0;
+        if (local_prime_and_unmute(out) != 0)
+            return -1;
     }
     unsigned int xrun_retries = 0;
     while (count) {
@@ -349,18 +468,26 @@ static int write_local(audio_out *out, const int32_t *frames, unsigned int count
             src = ramped;
         }
         out->write_calls++;
-        int written = pcm_writei(out->local, src, chunk);
+        int written = local_write_chunk(out, src, chunk);
         if (written == -EPIPE && xrun_retries++ < 2) {
             out->xrun_recoveries++;
             out->total_xruns++;
             uint64_t t0 = audio_out_monotonic_ms();
+            (void)app_dac_set_mute(true);
+            usleep(LOCAL_MUTE_SETTLE_US);
             pcm_close(out->local);
             out->local = open_local_impl(out->rate, false);
             if (!out->local) {
                 app_logf("audio_out", "Local PCM XRUN reopen failed");
                 return -1;
             }
+            out->local_first_write = true;
+            out->local_unmute_pending = true;
             out->local_fade_pos = 0;
+            if (local_prime_and_unmute(out) != 0) {
+                app_logf("audio_out", "Local PCM XRUN prime failed");
+                return -1;
+            }
             app_logf("audio_out", "Local PCM XRUN (-EPIPE #%u), reopened hw:%u,%u in %llums",
                      out->total_xruns, local_card, local_device,
                      (unsigned long long)(audio_out_monotonic_ms() - t0));
@@ -377,6 +504,10 @@ static int write_local(audio_out *out, const int32_t *frames, unsigned int count
         if ((unsigned int)written > chunk)
             return -1;
         out->pos_returns++;
+        out->local_last_sample[0] = src[(size_t)(written - 1) * CHANNELS];
+        out->local_last_sample[1] = src[(size_t)(written - 1) * CHANNELS + 1U];
+        out->local_playing = true;
+        out->local_sil_started_ms = 0;
         if (fading) {
             unsigned int next_pos = out->local_fade_pos + (unsigned int)written;
             out->local_fade_pos = (next_pos > out->local_fade_len) ? out->local_fade_len : next_pos;
@@ -567,7 +698,75 @@ static bool bt_soft_abort_cb(void *ctx)
 
 void audio_out_soft_silence(audio_out *out, unsigned int silence_ms)
 {
-    if (!out || !out->bluetooth || !out->remote)
+    if (!out)
+        return;
+    if (!out->bluetooth) {
+        if (!out->local || out->local_unmute_pending)
+            return;
+        local_sil_pause(out);
+        if (!out->local_playing) {
+            out->local_fade_pos = 0;
+            out->local_last_sample[0] = 0;
+            out->local_last_sample[1] = 0;
+            if (out->local_sil_started_ms == 0)
+                out->local_sil_started_ms = audio_out_monotonic_ms();
+            local_sil_start(out);
+            return;
+        }
+        bool ok = true;
+        if (out->local_last_sample[0] != 0 || out->local_last_sample[1] != 0) {
+            unsigned int decay_frames = out->rate / 100U;
+            if (decay_frames < 256U)
+                decay_frames = 256U;
+            if (decay_frames > 1024U)
+                decay_frames = 1024U;
+            int32_t decay[1024U * CHANNELS];
+            int32_t s0 = out->local_last_sample[0];
+            int32_t s1 = out->local_last_sample[1];
+            for (unsigned int f = 0; f < decay_frames; ++f) {
+                uint64_t rem = (uint64_t)(decay_frames - 1U - f);
+                uint64_t den = (uint64_t)decay_frames;
+                uint32_t g_q16 = (uint32_t)((rem * rem * 65536ULL) / (den * den));
+                decay[(size_t)f * CHANNELS]      = (int32_t)(((int64_t)s0 * (int64_t)g_q16) / 65536LL);
+                decay[(size_t)f * CHANNELS + 1U] = (int32_t)(((int64_t)s1 * (int64_t)g_q16) / 65536LL);
+            }
+            unsigned int off = 0;
+            while (off < decay_frames) {
+                unsigned int n = decay_frames - off;
+                if (n > 512U)
+                    n = 512U;
+                int wr = local_write_chunk(out, decay + (size_t)off * CHANNELS, n);
+                if (wr <= 0) {
+                    ok = false;
+                    break;
+                }
+                off += (unsigned int)wr;
+            }
+        }
+        if (ok && silence_ms > 0) {
+            unsigned int sil_frames = (unsigned int)(((uint64_t)out->rate * (uint64_t)silence_ms) / 1000ULL);
+            unsigned int max_sil = out->rate / 10U;
+            if (sil_frames > max_sil)
+                sil_frames = max_sil;
+            int32_t zeros[512U * CHANNELS];
+            memset(zeros, 0, sizeof(zeros));
+            while (sil_frames > 0) {
+                unsigned int n = sil_frames > 512U ? 512U : sil_frames;
+                int wr = local_write_chunk(out, zeros, n);
+                if (wr <= 0)
+                    break;
+                sil_frames -= (unsigned int)wr;
+            }
+        }
+        out->local_playing = false;
+        out->local_fade_pos = 0;
+        out->local_last_sample[0] = 0;
+        out->local_last_sample[1] = 0;
+        out->local_sil_started_ms = audio_out_monotonic_ms();
+        local_sil_start(out);
+        return;
+    }
+    if (!out->remote)
         return;
     bt_sil_pause(out);
     if (!out->bt_playing) {
@@ -737,6 +936,9 @@ static int write_bluetooth(audio_out *out, const int32_t *frames, unsigned int c
 
 static int drain_local(audio_out *out)
 {
+    local_sil_pause(out);
+    if (out->local_unmute_pending)
+        return 0;
     int result;
     do {
         result = ioctl(pcm_get_file_descriptor(out->local), SNDRV_PCM_IOCTL_DRAIN);
@@ -910,10 +1112,36 @@ audio_out *audio_out_open_ex(unsigned int preferred_rate, audio_out_abort_fn abo
     }
     out->rate = chosen_rate;
     out->local_unmute_pending = true;
+    out->local_first_write = true;
+    out->local_playing = false;
+    out->local_sil_started_ms = 0;
     out->local_fade_pos = 0;
     out->local_fade_len = chosen_rate / 33U; /* ~30 ms quadratic ease-in */
     if (out->local_fade_len < 128U)
         out->local_fade_len = 128U;
+    if (pthread_mutex_init(&out->local_io_lock, NULL) == 0) {
+        pthread_condattr_t cattr;
+        bool cond_ok = false;
+        if (pthread_condattr_init(&cattr) == 0) {
+            if (pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC) == 0 &&
+                pthread_cond_init(&out->local_io_cond, &cattr) == 0) {
+                out->local_io_cond_mono = true;
+                cond_ok = true;
+            }
+            pthread_condattr_destroy(&cattr);
+        }
+        if (!cond_ok && pthread_cond_init(&out->local_io_cond, NULL) == 0) {
+            out->local_io_cond_mono = false;
+            cond_ok = true;
+        }
+        if (cond_ok) {
+            out->local_sync_inited = true;
+            if (pthread_create(&out->local_sil_thread, NULL, local_sil_thread_main, out) == 0)
+                out->local_sil_running = true;
+        } else {
+            pthread_mutex_destroy(&out->local_io_lock);
+        }
+    }
     return out;
 }
 
@@ -996,6 +1224,12 @@ int audio_out_reset(audio_out *out)
             app_logf("audio_out", "BT PCM prepare after drop failed: %s", strerror(-r));
         return r == 0 ? 0 : -1;
     }
+    local_sil_pause(out);
+    out->local_playing = false;
+    out->local_sil_started_ms = 0;
+    out->local_last_sample[0] = 0;
+    out->local_last_sample[1] = 0;
+    out->local_first_write = true;
     (void)pcm_stop(out->local);
     int r = pcm_prepare(out->local);
     if (r != 0)
@@ -1089,7 +1323,38 @@ void audio_out_close(audio_out *out)
         alsa.pcm_drop(out->remote);
         alsa.pcm_close(out->remote);
     } else {
-        (void)app_dac_set_mute(true);
+        if (!out->local_unmute_pending) {
+            if (out->local_playing)
+                audio_out_soft_silence(out, 20U);
+            if (out->local_sil_running && out->local_sil_started_ms > 0) {
+                while (true) {
+                    uint64_t now_ms = audio_out_monotonic_ms();
+                    if (now_ms >= out->local_sil_started_ms &&
+                        (now_ms - out->local_sil_started_ms) >= LOCAL_CLOSE_DRAIN_MS) {
+                        break;
+                    }
+                    usleep(15000);
+                }
+            }
+            (void)app_dac_set_mute(true);
+            usleep(LOCAL_MUTE_SETTLE_US);
+        } else {
+            (void)app_dac_set_mute(true);
+        }
+        if (out->local_sil_running) {
+            pthread_mutex_lock(&out->local_io_lock);
+            out->local_sil_active = false;
+            out->local_sil_quit = true;
+            pthread_cond_signal(&out->local_io_cond);
+            pthread_mutex_unlock(&out->local_io_lock);
+            pthread_join(out->local_sil_thread, NULL);
+            out->local_sil_running = false;
+        }
+        if (out->local_sync_inited) {
+            pthread_cond_destroy(&out->local_io_cond);
+            pthread_mutex_destroy(&out->local_io_lock);
+            out->local_sync_inited = false;
+        }
         pcm_close(out->local);
     }
     free(out);
