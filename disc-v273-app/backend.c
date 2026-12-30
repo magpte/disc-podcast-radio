@@ -778,8 +778,4 @@ void backend_apply_route_dsee(bool bt_active)
         (void)store_set_dsee_mode(mode);
         (void)store_set_dsee_upsample(upsample);
     }
-    app_logf("backend", "Auto DSEE route=%s -> prof=%s up=%d",
-             bt_active ? "bt" : "wired",
-             dsee_stage_profile_name((dsee_profile_t)mode),
-             upsample ? 1 : 0);
 }

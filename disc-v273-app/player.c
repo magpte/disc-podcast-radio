@@ -629,11 +629,9 @@ static bool player_sync_output_pipeline(audio_out **out_ptr, unsigned int gen,
     int br = (!use_legacy_so && finfo) ? finfo->bit_rate : 0;
 
     unsigned int planned_dec = 0;
-    dsee_mode_t planned_eff = DSEE_MODE_OFF;
-    const char *plan_reason = "off";
     unsigned int planned_out = dsee_stage_plan_rates(
         (dsee_mode_t)user_mode, codec, src_rate, plan_bt,
-        (use_legacy_so || !fdec), &planned_dec, &planned_eff, &plan_reason);
+        (use_legacy_so || !fdec), &planned_dec, NULL, NULL);
 
     unsigned int target_out_rate = (planned_out > 0) ? planned_out : preferred_rate;
     if (!ensure_audio_out(out_ptr, gen, target_out_rate))
@@ -644,7 +642,7 @@ static bool player_sync_output_pipeline(audio_out **out_ptr, unsigned int gen,
     if (actual_bt != plan_bt && dsee) {
         planned_out = dsee_stage_plan_rates(
             (dsee_mode_t)user_mode, codec, src_rate, actual_bt,
-            (use_legacy_so || !fdec), &planned_dec, &planned_eff, &plan_reason);
+            (use_legacy_so || !fdec), &planned_dec, NULL, NULL);
         unsigned int retry_rate = (planned_out > 0) ? planned_out : preferred_rate;
         if (!ensure_audio_out(out_ptr, gen, retry_rate))
             return false;
@@ -658,7 +656,6 @@ static bool player_sync_output_pipeline(audio_out **out_ptr, unsigned int gen,
     unsigned int dec_rate = out_rate;
     bool active = false;
     dsee_mode_t eff = DSEE_MODE_OFF;
-    const char *reason = plan_reason;
 
     if (dsee && planned_out > 0 && planned_dec > 0) {
         /* If BT negotiated 44.1k/48k different from planned_dec, let ff_dec match BT for F76. */
@@ -678,7 +675,7 @@ static bool player_sync_output_pipeline(audio_out **out_ptr, unsigned int gen,
         cfg.out_rate = (int)out_rate;
         cfg.is_bluetooth = actual_bt;
         cfg.legacy_decoder = (use_legacy_so || !fdec);
-        active = dsee_stage_configure(dsee, &cfg, &reason);
+        active = dsee_stage_configure(dsee, &cfg, NULL);
         if (active) {
             dec_rate = cfg_dec_rate;
             eff = dsee_stage_effective_mode(dsee);
@@ -701,21 +698,6 @@ static bool player_sync_output_pipeline(audio_out **out_ptr, unsigned int gen,
         pipe->eff_mode = eff;
     }
     publish_dsee_state(gen, active, eff, out_rate);
-
-    if (req_prof != DSEE_PROFILE_OFF) {
-        app_logf("player", "DSEE cfg: prof=%s up=%d req=%s eff=%s active=%d codec=%s src=%dHz/%dch/%dkbps dec=%uHz out=%uHz bt=%d lv=%d reason=%s",
-                 dsee_stage_profile_name((dsee_profile_t)req_prof),
-                 req_up ? 1 : 0,
-                 dsee_stage_mode_name(req_mode),
-                 dsee_stage_mode_name(eff),
-                 active ? 1 : 0,
-                 codec[0] ? codec : "legacy",
-                 src_rate, src_ch, br / 1000,
-                 dec_rate, out_rate,
-                 actual_bt ? 1 : 0,
-                 dsee ? dsee_stage_level(dsee) : 16,
-                 reason ? reason : "?");
-    }
     return true;
 }
 
@@ -1556,7 +1538,7 @@ written_ok:
                                 uint64_t dsw = (fnow.swr_time_us - health_ff_prev.swr_time_us) / 1000ULL;
                                 uint64_t derr = fnow.decode_errors - health_ff_prev.decode_errors;
                                 health_ff_prev = fnow;
-                                if (derr > 0 || health_xruns > 0 || pipe.dsee_active) {
+                                if (derr > 0 || health_xruns > 0) {
                                     app_logf("player", "Health (%llus) engine=ffdec(%s) out=%uHz frames=%llu io=%llums demux=%llums dec=%llums(max=%llu) swr=%llums dsp=%llums(max=%llu) wr=%llums(max=%llu) errs=%llu xruns=%u dsee=%d/%s rss=%uKB",
                                              (unsigned long long)((now_ms - health_start_ms) / 1000ULL),
                                              fnow.codec,
