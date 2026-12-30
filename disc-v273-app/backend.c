@@ -232,12 +232,6 @@ int backend_start(void)
         store_load_playlist_snapshot(&g_playlist);
         mark_playlist_flags(&g_feeds, &g_playlist);
         atomic_store(&g_auto_sleep_sec, store_get_auto_sleep_sec());
-        int dm = store_get_dsee_mode();
-        atomic_store(&g_dsee_mode, dm);
-        player_set_dsee_mode(dm);
-        bool du = store_get_dsee_upsample();
-        atomic_store(&g_dsee_upsample, du);
-        player_set_dsee_upsample(du);
         char codec[16];
         store_get_bt_codec(codec, sizeof(codec));
         pthread_mutex_lock(&g_bt_codec_lock);
@@ -253,6 +247,7 @@ int backend_start(void)
     (void)rss_sync_start(on_catalog_updated);
     (void)pod_discover_start();
     g_backend_started = true;
+    backend_apply_route_dsee(app_volume_is_bluetooth());
     app_logf("backend", "In-process backend v%s started (feeds=%u radio_cats=%u)",
              APP_VERSION, g_feeds.count, g_radios.count);
     return 0;
@@ -769,4 +764,22 @@ void backend_request_set_dsee_upsample(bool enable)
     atomic_store(&g_dsee_upsample, enable);
     player_set_dsee_upsample(enable);
     (void)store_set_dsee_upsample(enable);
+}
+
+void backend_apply_route_dsee(bool bt_active)
+{
+    int mode = DSEE_PROFILE_STANDARD;
+    bool upsample = !bt_active;
+    atomic_store(&g_dsee_mode, mode);
+    atomic_store(&g_dsee_upsample, upsample);
+    player_set_dsee_mode(mode);
+    player_set_dsee_upsample(upsample);
+    if (g_backend_started && !app_exiting()) {
+        (void)store_set_dsee_mode(mode);
+        (void)store_set_dsee_upsample(upsample);
+    }
+    app_logf("backend", "Auto DSEE route=%s -> prof=%s up=%d",
+             bt_active ? "bt" : "wired",
+             dsee_stage_profile_name((dsee_profile_t)mode),
+             upsample ? 1 : 0);
 }

@@ -1091,6 +1091,8 @@ void ui_on_wireless_event(bool is_bt, const char *tag, const char *rest)
 
     if (scr_home && lv_scr_act() == scr_home)
         update_home();
+    else if (scr_settings && lv_scr_act() == scr_settings)
+        update_settings_labels();
 }
 
 static void feed_drag_reset_visuals(void)

@@ -236,6 +236,15 @@ static void unescape_wpa_ssid(const char *src, char *dst, size_t dst_sz)
     dst[end - start] = '\0';
 }
 
+static void notify_audio_route_change(bool bt_active, const char *bt_mac)
+{
+    bool was_bt = app_volume_is_bluetooth();
+    app_on_audio_route_changed(bt_active, bt_mac);
+    if (bt_active != was_bt && !app_exiting())
+        backend_apply_route_dsee(bt_active);
+    audio_out_set_bluetooth(bt_active ? bt_mac : "");
+}
+
 static void handle_line(wireless_proc_t *p, char *line)
 {
     char *tab = strchr(line, '\t');
@@ -288,14 +297,12 @@ static void handle_line(wireless_proc_t *p, char *line)
             if (rest[0] == '\0') {
                 g_bt_check_inflight = false;
                 app_set_bt_state(true, ready, false, "", "");
-                app_on_audio_route_changed(false, "");
-                audio_out_set_bluetooth("");
+                notify_audio_route_change(false, "");
                 if (conn)
                     app_logf("wireless", "BT LINK disconnected");
             } else {
                 app_set_bt_state(true, ready, true, rest, name);
-                app_on_audio_route_changed(true, rest);
-                audio_out_set_bluetooth(rest);
+                notify_audio_route_change(true, rest);
                 app_logf("wireless", "BT LINK connected=%s", rest);
             }
         } else if (strcmp(tag, "INFO") == 0) {
@@ -361,8 +368,7 @@ static void poll_proc(wireless_proc_t *p)
                 app_set_wifi_state(false, false, "", "", "");
             else {
                 app_set_bt_state(false, false, false, "", "");
-                app_on_audio_route_changed(false, "");
-                audio_out_set_bluetooth("");
+                notify_audio_route_change(false, "");
             }
             app_logf("wireless", "%s helper exited (status=0x%x)", p->is_bt ? "BT" : "Wi-Fi", status);
             if (event_cb)
@@ -432,8 +438,7 @@ int wireless_start_bt(void)
 void wireless_stop_bt(void)
 {
     stop_proc(&bt_proc, 3000);
-    app_on_audio_route_changed(false, "");
-    audio_out_set_bluetooth("");
+    notify_audio_route_change(false, "");
     app_set_bt_state(false, false, false, "", "");
 }
 
@@ -447,8 +452,7 @@ void wireless_stop_bt_async(void)
     bt_proc.oversized = false;
     g_bt_check_inflight = false;
     g_bt_check_sent_ms = 0;
-    app_on_audio_route_changed(false, "");
-    audio_out_set_bluetooth("");
+    notify_audio_route_change(false, "");
     app_set_bt_state(false, false, false, "", "");
     if (bt_proc.pid > 0 && !bt_proc.stopping) {
         kill(bt_proc.pid, SIGTERM);
@@ -493,12 +497,10 @@ void wireless_notify_bt_audio_lost(void)
     app_get_bt_state(&en, &ready, &conn, NULL, 0, NULL, 0);
     if (conn) {
         app_set_bt_state(en, ready, false, "", "");
-        app_on_audio_route_changed(false, "");
-        audio_out_set_bluetooth("");
+        notify_audio_route_change(false, "");
         app_logf("wireless", "BT audio lost -> switched to wired");
     } else {
-        app_on_audio_route_changed(false, "");
-        audio_out_set_bluetooth("");
+        notify_audio_route_change(false, "");
     }
     atomic_store(&g_bt_check_pending, true);
 }

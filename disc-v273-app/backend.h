@@ -167,5 +167,6 @@ int backend_get_dsee_mode(void);
 void backend_request_set_dsee_mode(int mode);
 bool backend_get_dsee_upsample(void);
 void backend_request_set_dsee_upsample(bool enable);
+void backend_apply_route_dsee(bool bt_active);
 
 #endif
