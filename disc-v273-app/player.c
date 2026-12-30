@@ -932,11 +932,23 @@ static void run_play_job(play_job_t *job, audio_out **out_ptr,
                         int64_t pms = base_ms + (int64_t)((played_frames * 1000ULL) / out_rate);
                         store_save_breakpoint(job->orig_url, job->title, job->subtitle, (int)(pms / 1000), job->dur_sec);
                     }
-                    (void)app_dac_set_mute(true);
                     if (*out_ptr) {
-                        audio_out_close(*out_ptr);
-                        *out_ptr = NULL;
+                        if (audio_out_is_bluetooth(*out_ptr)) {
+                            audio_out_soft_silence(*out_ptr, 50U);
+                        } else {
+                            (void)app_dac_set_mute(true);
+                            audio_out_close(*out_ptr);
+                            *out_ptr = NULL;
+                        }
+                    } else {
+                        (void)app_dac_set_mute(true);
                     }
+                }
+                if (*out_ptr && audio_out_is_bluetooth(*out_ptr) &&
+                    (audio_out_get_version(*out_ptr) != audio_out_route_version() ||
+                     (player_monotonic_ms() - pause_start_ms) >= 15000ULL)) {
+                    audio_out_close(*out_ptr);
+                    *out_ptr = NULL;
                 }
                 if (!audio_out_bluetooth_active() && app_dac_is_powered() &&
                     (player_monotonic_ms() - pause_start_ms) >= 5000ULL) {
@@ -1679,6 +1691,7 @@ static void *play_worker_main(void *arg)
 {
     (void)arg;
     audio_out *shared_out = NULL;
+    uint64_t bt_idle_since_ms = 0;
     dsee_stage_t *shared_dsee = dsee_stage_create();
     int32_t *dsee_out_buf = malloc(DSEE_STAGE_OUT_MAX_FRAMES * PCM_CHANNELS * sizeof(int32_t));
     if (!shared_dsee || !dsee_out_buf) {
@@ -1693,10 +1706,30 @@ static void *play_worker_main(void *arg)
         play_job_t *job = NULL;
         pthread_mutex_lock(&job_lock);
         while (!pending_job && !atomic_load(&shutdown_flag)) {
-            if (shared_out) {
+            if (shared_out && !audio_out_is_bluetooth(shared_out)) {
                 audio_out_close(shared_out);
                 shared_out = NULL;
+                bt_idle_since_ms = 0;
                 (void)app_dac_set_mute(true);
+            } else if (shared_out && audio_out_is_bluetooth(shared_out)) {
+                if (bt_idle_since_ms == 0)
+                    bt_idle_since_ms = player_monotonic_ms();
+                bool bt_route_stale = (audio_out_get_version(shared_out) != audio_out_route_version());
+                bool bt_idle_expired = (player_monotonic_ms() - bt_idle_since_ms >= 15000ULL);
+                if (bt_route_stale || bt_idle_expired) {
+                    audio_out *to_close = shared_out;
+                    shared_out = NULL;
+                    bt_idle_since_ms = 0;
+                    pthread_mutex_unlock(&job_lock);
+                    audio_out_close(to_close);
+                    pthread_mutex_lock(&job_lock);
+                    continue;
+                }
+                struct timespec ts;
+                clock_gettime(job_cond_monotonic ? CLOCK_MONOTONIC : CLOCK_REALTIME, &ts);
+                ts.tv_sec += 1;
+                (void)pthread_cond_timedwait(&job_cond, &job_lock, &ts);
+                continue;
             }
             if (app_dac_is_powered()) {
                 struct timespec ts;
@@ -1728,7 +1761,12 @@ static void *play_worker_main(void *arg)
         if (!job)
             continue;
         if (job->gen == atomic_load(&active_gen) && !atomic_load(&shutdown_flag)) {
+            bt_idle_since_ms = 0;
             run_play_job(job, &shared_out, shared_dsee, dsee_out_buf);
+            if (shared_out && audio_out_is_bluetooth(shared_out)) {
+                audio_out_soft_silence(shared_out, 50U);
+                bt_idle_since_ms = player_monotonic_ms();
+            }
             downloader_set_playback_active(false);
             if (atomic_load(&active_gen) == job->gen) {
                 pthread_mutex_lock(&state_lock);

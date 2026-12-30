@@ -25,7 +25,8 @@
 #define BT_WRITE_WAIT_MS 50
 #define BT_WRITE_STALL_TIMEOUT_MS 3000ULL
 #define BT_RAMP_FRAMES 384U
-#define BT_PRIME_SILENCE_MS 80U
+#define BT_PRIME_SILENCE_MS 300U
+#define BT_CLOSE_DRAIN_MS 320ULL
 #define BT_SOFT_SILENCE_TIMEOUT_MS 200ULL
 #define BT_SCALE_CHUNK 512U
 
@@ -90,6 +91,15 @@ struct audio_out {
     bool bt_playing;
     uint64_t bt_last_write_ms;
     int32_t bt_last_sample[CHANNELS];
+    pthread_mutex_t bt_io_lock;
+    pthread_cond_t bt_io_cond;
+    pthread_t bt_sil_thread;
+    bool bt_sync_inited;
+    bool bt_io_cond_mono;
+    bool bt_sil_running;
+    bool bt_sil_active;
+    bool bt_sil_quit;
+    uint64_t bt_sil_started_ms;
     bool local_unmute_pending;
     unsigned int local_fade_pos;
     unsigned int local_fade_len;
@@ -484,20 +494,86 @@ typedef struct {
     unsigned int expected_version;
 } bt_soft_abort_ctx_t;
 
+static void *bt_sil_thread_main(void *arg)
+{
+    audio_out *out = arg;
+    int32_t zeros[1024U * CHANNELS];
+    memset(zeros, 0, sizeof(zeros));
+
+    pthread_mutex_lock(&out->bt_io_lock);
+    while (!out->bt_sil_quit) {
+        if (!out->bt_sil_active) {
+            pthread_cond_wait(&out->bt_io_cond, &out->bt_io_lock);
+            continue;
+        }
+        if (audio_out_route_version() != out->version) {
+            out->bt_sil_active = false;
+            continue;
+        }
+        long wr = alsa.pcm_writei(out->remote, zeros, 1024U);
+        if (wr > 0) {
+            out->bt_last_write_ms = audio_out_monotonic_ms();
+            continue;
+        }
+        if (wr == -EPIPE || wr == -ESTRPIPE) {
+            (void)alsa.pcm_prepare(out->remote);
+            continue;
+        }
+        if (wr < 0 && wr != -EAGAIN) {
+            out->bt_sil_active = false;
+            continue;
+        }
+        struct timespec ts;
+        clock_gettime(out->bt_io_cond_mono ? CLOCK_MONOTONIC : CLOCK_REALTIME, &ts);
+        ts.tv_nsec += 20000000L;
+        if (ts.tv_nsec >= 1000000000L) {
+            ts.tv_sec += 1;
+            ts.tv_nsec -= 1000000000L;
+        }
+        (void)pthread_cond_timedwait(&out->bt_io_cond, &out->bt_io_lock, &ts);
+    }
+    pthread_mutex_unlock(&out->bt_io_lock);
+    return NULL;
+}
+
+static void bt_sil_pause(audio_out *out)
+{
+    if (!out || !out->bt_sil_running)
+        return;
+    pthread_mutex_lock(&out->bt_io_lock);
+    out->bt_sil_active = false;
+    pthread_cond_signal(&out->bt_io_cond);
+    pthread_mutex_unlock(&out->bt_io_lock);
+}
+
+static void bt_sil_start(audio_out *out)
+{
+    if (!out || !out->bt_sil_running)
+        return;
+    pthread_mutex_lock(&out->bt_io_lock);
+    if (!out->bt_sil_quit) {
+        out->bt_sil_active = true;
+        pthread_cond_signal(&out->bt_io_cond);
+    }
+    pthread_mutex_unlock(&out->bt_io_lock);
+}
+
 static bool bt_soft_abort_cb(void *ctx)
 {
     const bt_soft_abort_ctx_t *c = ctx;
-    return app_exiting() || audio_out_route_version() != c->expected_version;
+    return audio_out_route_version() != c->expected_version;
 }
 
 void audio_out_soft_silence(audio_out *out, unsigned int silence_ms)
 {
     if (!out || !out->bluetooth || !out->remote)
         return;
+    bt_sil_pause(out);
     if (!out->bt_playing) {
         out->bt_fade_pos = 0;
         out->bt_last_sample[0] = 0;
         out->bt_last_sample[1] = 0;
+        bt_sil_start(out);
         return;
     }
 
@@ -546,11 +622,14 @@ void audio_out_soft_silence(audio_out *out, unsigned int silence_ms)
     out->bt_last_sample[0] = 0;
     out->bt_last_sample[1] = 0;
     out->bt_last_write_ms = audio_out_monotonic_ms();
+    out->bt_sil_started_ms = out->bt_last_write_ms;
+    bt_sil_start(out);
 }
 
 static int write_bluetooth(audio_out *out, const int32_t *frames, unsigned int count,
                            audio_out_abort_fn abort_cb, void *abort_ctx)
 {
+    bt_sil_pause(out);
     int32_t scaled[BT_SCALE_CHUNK * CHANNELS];
     if (!out->bt_playing && out->bt_prime_silence == 0) {
         if (alsa.pcm_state) {
@@ -646,6 +725,7 @@ static int write_bluetooth(audio_out *out, const int32_t *frames, unsigned int c
         out->bt_last_sample[0] = src[(size_t)(chunk - 1U) * CHANNELS];
         out->bt_last_sample[1] = src[(size_t)(chunk - 1U) * CHANNELS + 1U];
         out->bt_playing = true;
+        out->bt_sil_started_ms = 0;
         out->bt_last_write_ms = audio_out_monotonic_ms();
 
         frames += chunk * CHANNELS;
@@ -671,6 +751,7 @@ static int drain_local(audio_out *out)
 
 static int drain_bluetooth(audio_out *out)
 {
+    bt_sil_pause(out);
     alsa.pcm_start(out->remote);
     int result = 0;
     for (int i = 0; i < 25; ++i) {
@@ -752,6 +833,30 @@ audio_out *audio_out_open_ex(unsigned int preferred_rate, audio_out_abort_fn abo
             out->bt_prime_silence = (unsigned int)(((uint64_t)actual_rate * BT_PRIME_SILENCE_MS) / 1000ULL);
             out->bt_playing = false;
             out->bt_last_write_ms = 0;
+            out->bt_sil_started_ms = 0;
+            if (pthread_mutex_init(&out->bt_io_lock, NULL) == 0) {
+                pthread_condattr_t cattr;
+                bool cond_ok = false;
+                if (pthread_condattr_init(&cattr) == 0) {
+                    if (pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC) == 0 &&
+                        pthread_cond_init(&out->bt_io_cond, &cattr) == 0) {
+                        out->bt_io_cond_mono = true;
+                        cond_ok = true;
+                    }
+                    pthread_condattr_destroy(&cattr);
+                }
+                if (!cond_ok && pthread_cond_init(&out->bt_io_cond, NULL) == 0) {
+                    out->bt_io_cond_mono = false;
+                    cond_ok = true;
+                }
+                if (cond_ok) {
+                    out->bt_sync_inited = true;
+                    if (pthread_create(&out->bt_sil_thread, NULL, bt_sil_thread_main, out) == 0)
+                        out->bt_sil_running = true;
+                } else {
+                    pthread_mutex_destroy(&out->bt_io_lock);
+                }
+            }
             return out;
         }
         if (abort_cb && abort_cb(abort_ctx)) {
@@ -877,11 +982,13 @@ int audio_out_reset(audio_out *out)
         return -1;
     out->bt_fade_pos = 0;
     out->bt_playing = false;
+    out->bt_sil_started_ms = 0;
     out->bt_prime_silence = (unsigned int)(((uint64_t)out->rate * BT_PRIME_SILENCE_MS) / 1000ULL);
     out->bt_last_sample[0] = 0;
     out->bt_last_sample[1] = 0;
     out->local_fade_pos = 0;
     if (out->bluetooth) {
+        bt_sil_pause(out);
         (void)alsa.pcm_drop(out->remote);
         int r = alsa.pcm_prepare(out->remote);
         if (r != 0)
@@ -951,6 +1058,33 @@ void audio_out_close(audio_out *out)
     if (!out)
         return;
     if (out->bluetooth) {
+        if (out->bt_playing)
+            audio_out_soft_silence(out, 50U);
+        if (out->bt_sil_running && out->bt_sil_started_ms > 0 &&
+            audio_out_route_version() == out->version) {
+            while (audio_out_route_version() == out->version) {
+                uint64_t now_ms = audio_out_monotonic_ms();
+                if (now_ms >= out->bt_sil_started_ms &&
+                    (now_ms - out->bt_sil_started_ms) >= BT_CLOSE_DRAIN_MS) {
+                    break;
+                }
+                usleep(20000);
+            }
+        }
+        if (out->bt_sil_running) {
+            pthread_mutex_lock(&out->bt_io_lock);
+            out->bt_sil_active = false;
+            out->bt_sil_quit = true;
+            pthread_cond_signal(&out->bt_io_cond);
+            pthread_mutex_unlock(&out->bt_io_lock);
+            pthread_join(out->bt_sil_thread, NULL);
+            out->bt_sil_running = false;
+        }
+        if (out->bt_sync_inited) {
+            pthread_cond_destroy(&out->bt_io_cond);
+            pthread_mutex_destroy(&out->bt_io_lock);
+            out->bt_sync_inited = false;
+        }
         alsa.pcm_drop(out->remote);
         alsa.pcm_close(out->remote);
     } else {
