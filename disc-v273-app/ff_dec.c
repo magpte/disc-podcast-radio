@@ -884,7 +884,7 @@ ff_dec_status_t ff_dec_seek(ff_dec_t *dec, int64_t target_ms, int64_t *actual_ms
     dec->swr_flushed = false;
     dec->stage_pos = 0;
     dec->stage_len = 0;
-    dec->discard_ms = 55U;
+    dec->discard_ms = 120U;
     dec->discard_frames = 0;
     if (dec->swr)
         ff.swr_free(&dec->swr);

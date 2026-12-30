@@ -526,10 +526,7 @@ static void reset_or_reopen_audio_out(audio_out **out_ptr)
         *out_ptr = NULL;
         return;
     }
-    if (audio_out_reset(*out_ptr) != 0) {
-        audio_out_close(*out_ptr);
-        *out_ptr = NULL;
-    }
+    audio_out_soft_silence(*out_ptr, 50U);
 }
 
 typedef struct {
@@ -790,7 +787,7 @@ static void run_play_job(play_job_t *job, audio_out **out_ptr,
                 downloader_set_playback_active(false);
                 return;
             } else if (fdec && did_byte_seek) {
-                ff_dec_set_discard_ms(fdec, 85U);
+                ff_dec_set_discard_ms(fdec, 120U);
             }
         }
 
@@ -1132,7 +1129,6 @@ static void run_play_job(play_job_t *job, audio_out **out_ptr,
                 played_frames = 0;
                 empty_reads = 0;
                 overload_windows = 0;
-                reset_or_reopen_audio_out(out_ptr);
                 if (!player_sync_output_pipeline(out_ptr, job->gen, fdec, &finfo, use_legacy_so,
                                                  preferred_rate, dsee, runtime_cap_mode, &pipe)) {
                     if (fdec) ff_dec_close(fdec);

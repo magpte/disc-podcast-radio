@@ -25,7 +25,8 @@
 #define BT_WRITE_WAIT_MS 50
 #define BT_WRITE_STALL_TIMEOUT_MS 3000ULL
 #define BT_RAMP_FRAMES 384U
-#define BT_FADEIN_FRAMES 960U /* ~20 ms fade-in on open/reset/toggle */
+#define BT_PRIME_SILENCE_MS 80U
+#define BT_SOFT_SILENCE_TIMEOUT_MS 200ULL
 #define BT_SCALE_CHUNK 512U
 
 /* Perceptual BT curve: v=0 mute, v=1..120 spans -40.0 dB .. 0.0 dB (~0.336 dB/step), max 1.0 (zero clipping) */
@@ -47,6 +48,7 @@ typedef struct {
                           unsigned int rate, int soft_resample, unsigned int latency);
     long (*pcm_writei)(void *pcm, const void *buffer, unsigned long frames);
     int (*pcm_wait)(void *pcm, int timeout);
+    int (*pcm_state)(void *pcm);
     int (*pcm_prepare)(void *pcm);
     int (*pcm_start)(void *pcm);
     int (*pcm_drain)(void *pcm);
@@ -66,6 +68,9 @@ enum {
     ALSA_OPEN_NONBLOCK = 1,
     ALSA_ACCESS_RW_INTERLEAVED = 3,
     ALSA_FORMAT_S32_LE = 10,
+    ALSA_PCM_STATE_RUNNING = 3,
+    ALSA_PCM_STATE_XRUN = 4,
+    ALSA_PCM_STATE_SUSPENDED = 7,
 };
 
 struct audio_out {
@@ -79,7 +84,12 @@ struct audio_out {
     unsigned int total_xruns;
     uint32_t bt_cur_gain_q16;
     bool bt_gain_init;
-    bool bt_fade_in;
+    unsigned int bt_fade_pos;
+    unsigned int bt_fade_len;
+    unsigned int bt_prime_silence;
+    bool bt_playing;
+    uint64_t bt_last_write_ms;
+    int32_t bt_last_sample[CHANNELS];
     bool local_unmute_pending;
     unsigned int local_fade_pos;
     unsigned int local_fade_len;
@@ -116,6 +126,7 @@ static bool load_alsa(void)
     alsa.pcm_set_params = dlsym(library, "snd_pcm_set_params");
     alsa.pcm_writei = dlsym(library, "snd_pcm_writei");
     alsa.pcm_wait = dlsym(library, "snd_pcm_wait");
+    alsa.pcm_state = dlsym(library, "snd_pcm_state");
     alsa.pcm_prepare = dlsym(library, "snd_pcm_prepare");
     alsa.pcm_start = dlsym(library, "snd_pcm_start");
     alsa.pcm_drain = dlsym(library, "snd_pcm_drain");
@@ -313,9 +324,12 @@ static int write_local(audio_out *out, const int32_t *frames, unsigned int count
             for (unsigned int f = 0; f < chunk; ++f) {
                 size_t base = (size_t)f * CHANNELS;
                 if (pos < len) {
-                    uint32_t g_q16 = (uint32_t)(((uint64_t)(pos + 1U) * 65536ULL) / len);
-                    ramped[base]     = (int32_t)(((int64_t)frames[base] * (int64_t)g_q16) >> 16);
-                    ramped[base + 1] = (int32_t)(((int64_t)frames[base + 1] * (int64_t)g_q16) >> 16);
+                    uint32_t g_q16 = (uint32_t)(((uint64_t)(pos + 1U) * (uint64_t)(pos + 1U) * 65536ULL) /
+                                                ((uint64_t)len * (uint64_t)len));
+                    if (g_q16 > 65536U)
+                        g_q16 = 65536U;
+                    ramped[base]     = (int32_t)(((int64_t)frames[base] * (int64_t)g_q16) / 65536LL);
+                    ramped[base + 1] = (int32_t)(((int64_t)frames[base + 1] * (int64_t)g_q16) / 65536LL);
                     pos++;
                 } else {
                     ramped[base]     = frames[base];
@@ -363,10 +377,209 @@ static int write_local(audio_out *out, const int32_t *frames, unsigned int count
     return 0;
 }
 
+static int write_bt_raw(audio_out *out, const int32_t *src, unsigned int frames,
+                        audio_out_abort_fn abort_cb, void *abort_ctx,
+                        uint64_t stall_timeout_ms, bool allow_reprepare,
+                        bool log_xrun)
+{
+    unsigned int xrun_retries = 0;
+    unsigned int zero_streak = 0;
+    uint64_t stall_start_ms = 0;
+    unsigned int left = frames;
+    while (left) {
+        if (abort_cb && abort_cb(abort_ctx))
+            return -1;
+        out->write_calls++;
+        long written = alsa.pcm_writei(out->remote, src, left);
+        if (written == -EAGAIN) {
+            uint64_t now_ms = audio_out_monotonic_ms();
+            if (stall_start_ms == 0) {
+                stall_start_ms = now_ms;
+            } else if (now_ms - stall_start_ms >= stall_timeout_ms) {
+                if (log_xrun)
+                    app_logf("audio_out", "BT PCM write timeout (%llums, nonblock stall)",
+                             (unsigned long long)(now_ms - stall_start_ms));
+                return -1;
+            }
+            if (abort_cb && abort_cb(abort_ctx))
+                return -1;
+            int wait_rc = alsa.pcm_wait ? alsa.pcm_wait(out->remote, BT_WRITE_WAIT_MS)
+                                        : (usleep(10000), 0);
+            if (wait_rc < 0) {
+                if (wait_rc == -EINTR)
+                    continue;
+                if (wait_rc == -EPIPE || wait_rc == -ESTRPIPE) {
+                    if (!allow_reprepare)
+                        return -1;
+                    if (xrun_retries++ < BT_WRITE_RETRIES) {
+                        if (log_xrun && xrun_retries == 1)
+                            app_logf("audio_out", "BT PCM wait err=%s (%d), retrying", strerror(-wait_rc), wait_rc);
+                        (void)alsa.pcm_prepare(out->remote);
+                        continue;
+                    }
+                }
+                if (log_xrun)
+                    app_logf("audio_out", "BT PCM wait failed: %s", strerror(-wait_rc));
+                return -1;
+            }
+            continue;
+        }
+        if (written == -EPIPE || written == -ESTRPIPE) {
+            if (!allow_reprepare)
+                return -1;
+            if (xrun_retries++ < BT_WRITE_RETRIES) {
+                if (log_xrun && xrun_retries == 1)
+                    app_logf("audio_out", "BT PCM write err=%s (%ld), retrying", strerror((int)-written), written);
+                (void)alsa.pcm_prepare(out->remote);
+                if (abort_cb && abort_cb(abort_ctx))
+                    return -1;
+                usleep(BT_WRITE_DELAY_US);
+                continue;
+            }
+            if (log_xrun)
+                app_logf("audio_out", "BT PCM write failed: %s", strerror((int)-written));
+            return -1;
+        }
+        if (written < 0) {
+            if (log_xrun)
+                app_logf("audio_out", "BT PCM write failed: %s", strerror((int)-written));
+            return -1;
+        }
+        if (written == 0) {
+            out->zero_returns++;
+            zero_streak++;
+            uint64_t now_ms = audio_out_monotonic_ms();
+            if (stall_start_ms == 0) {
+                stall_start_ms = now_ms;
+            } else if (now_ms - stall_start_ms >= stall_timeout_ms) {
+                if (log_xrun)
+                    app_logf("audio_out", "BT PCM write stalled (0 frames)");
+                return -1;
+            }
+            if (log_xrun && zero_streak == 1)
+                app_logf("audio_out", "BT PCM write returned 0 frames, retrying");
+            if (zero_streak >= 2) {
+                if (!allow_reprepare)
+                    return -1;
+                (void)alsa.pcm_prepare(out->remote);
+            }
+            if (abort_cb && abort_cb(abort_ctx))
+                return -1;
+            usleep(BT_WRITE_DELAY_US);
+            continue;
+        }
+        if ((unsigned long)written > left)
+            return -1;
+        stall_start_ms = 0;
+        xrun_retries = 0;
+        zero_streak = 0;
+        out->pos_returns++;
+        src += (unsigned int)written * CHANNELS;
+        left -= (unsigned int)written;
+    }
+    return 0;
+}
+
+typedef struct {
+    unsigned int expected_version;
+} bt_soft_abort_ctx_t;
+
+static bool bt_soft_abort_cb(void *ctx)
+{
+    const bt_soft_abort_ctx_t *c = ctx;
+    return app_exiting() || audio_out_route_version() != c->expected_version;
+}
+
+void audio_out_soft_silence(audio_out *out, unsigned int silence_ms)
+{
+    if (!out || !out->bluetooth || !out->remote)
+        return;
+    if (!out->bt_playing) {
+        out->bt_fade_pos = 0;
+        out->bt_last_sample[0] = 0;
+        out->bt_last_sample[1] = 0;
+        return;
+    }
+
+    bt_soft_abort_ctx_t sctx = {.expected_version = out->version};
+    bool ok = true;
+    if (out->bt_last_sample[0] != 0 || out->bt_last_sample[1] != 0) {
+        int32_t decay[256U * CHANNELS];
+        int32_t s0 = out->bt_last_sample[0];
+        int32_t s1 = out->bt_last_sample[1];
+        for (unsigned int f = 0; f < 256U; ++f) {
+            if (f < 240U) {
+                s0 = (int32_t)(((int64_t)s0 * 63700LL) / 65536LL);
+                s1 = (int32_t)(((int64_t)s1 * 63700LL) / 65536LL);
+            } else {
+                s0 = 0;
+                s1 = 0;
+            }
+            decay[(size_t)f * CHANNELS]      = s0;
+            decay[(size_t)f * CHANNELS + 1U] = s1;
+        }
+        if (write_bt_raw(out, decay, 256U, bt_soft_abort_cb, &sctx,
+                         BT_SOFT_SILENCE_TIMEOUT_MS, false, false) != 0) {
+            ok = false;
+        }
+    }
+
+    if (ok && silence_ms > 0) {
+        unsigned int sil_frames = (unsigned int)(((uint64_t)out->rate * (uint64_t)silence_ms) / 1000ULL);
+        unsigned int max_sil = out->rate / 4U;
+        if (sil_frames > max_sil)
+            sil_frames = max_sil;
+        int32_t zeros[BT_SCALE_CHUNK * CHANNELS];
+        memset(zeros, 0, sizeof(zeros));
+        while (sil_frames > 0) {
+            unsigned int n = sil_frames > BT_SCALE_CHUNK ? BT_SCALE_CHUNK : sil_frames;
+            if (write_bt_raw(out, zeros, n, bt_soft_abort_cb, &sctx,
+                             BT_SOFT_SILENCE_TIMEOUT_MS, false, false) != 0) {
+                break;
+            }
+            sil_frames -= n;
+        }
+    }
+
+    out->bt_playing = false;
+    out->bt_fade_pos = 0;
+    out->bt_last_sample[0] = 0;
+    out->bt_last_sample[1] = 0;
+    out->bt_last_write_ms = audio_out_monotonic_ms();
+}
+
 static int write_bluetooth(audio_out *out, const int32_t *frames, unsigned int count,
                            audio_out_abort_fn abort_cb, void *abort_ctx)
 {
     int32_t scaled[BT_SCALE_CHUNK * CHANNELS];
+    if (!out->bt_playing && out->bt_prime_silence == 0) {
+        if (alsa.pcm_state) {
+            int st = alsa.pcm_state(out->remote);
+            if (st != ALSA_PCM_STATE_RUNNING) {
+                if (st == ALSA_PCM_STATE_XRUN || st == ALSA_PCM_STATE_SUSPENDED)
+                    (void)alsa.pcm_prepare(out->remote);
+                out->bt_prime_silence = (unsigned int)(((uint64_t)out->rate * BT_PRIME_SILENCE_MS) / 1000ULL);
+                out->bt_fade_pos = 0;
+            }
+        } else if (out->bt_last_write_ms == 0 ||
+                   (audio_out_monotonic_ms() - out->bt_last_write_ms) >= 150ULL) {
+            out->bt_prime_silence = (unsigned int)(((uint64_t)out->rate * BT_PRIME_SILENCE_MS) / 1000ULL);
+            out->bt_fade_pos = 0;
+        }
+    }
+    if (out->bt_prime_silence > 0) {
+        memset(scaled, 0, sizeof(scaled));
+        unsigned int prime_left = out->bt_prime_silence;
+        while (prime_left > 0) {
+            unsigned int n = prime_left > BT_SCALE_CHUNK ? BT_SCALE_CHUNK : prime_left;
+            if (write_bt_raw(out, scaled, n, abort_cb, abort_ctx,
+                             BT_WRITE_STALL_TIMEOUT_MS, true, false) != 0)
+                return -1;
+            prime_left -= n;
+        }
+        out->bt_prime_silence = 0;
+    }
+
     while (count) {
         unsigned int chunk = count > BT_SCALE_CHUNK ? BT_SCALE_CHUNK : count;
         unsigned int vol = app_get_volume();
@@ -378,121 +591,62 @@ static int write_bluetooth(audio_out *out, const int32_t *frames, unsigned int c
             out->bt_gain_init = true;
         }
         uint32_t cur = out->bt_cur_gain_q16;
+        bool fading = (out->bt_fade_pos < out->bt_fade_len && out->bt_fade_len > 0);
 
         const int32_t *src = frames;
         if (cur == 0 && target == 0) {
             memset(scaled, 0, (size_t)chunk * CHANNELS * sizeof(int32_t));
+            if (fading) {
+                unsigned int next_pos = out->bt_fade_pos + chunk;
+                out->bt_fade_pos = (next_pos > out->bt_fade_len) ? out->bt_fade_len : next_pos;
+            }
             src = scaled;
-        } else if (cur == 65536U && target == 65536U) {
+        } else if (!fading && cur == 65536U && target == 65536U) {
             src = frames;
-        } else if (cur == target) {
+        } else if (!fading && cur == target) {
             size_t samples = (size_t)chunk * CHANNELS;
             for (size_t i = 0; i < samples; ++i)
-                scaled[i] = (int32_t)(((int64_t)frames[i] * (int64_t)cur) >> 16);
+                scaled[i] = (int32_t)(((int64_t)frames[i] * (int64_t)cur) / 65536LL);
             src = scaled;
         } else {
             int32_t diff = (int32_t)target - (int32_t)cur;
             uint32_t abs_diff = diff < 0 ? (uint32_t)(-diff) : (uint32_t)diff;
-            unsigned int ramp_frames = out->bt_fade_in ? BT_FADEIN_FRAMES : BT_RAMP_FRAMES;
-            uint32_t step = (abs_diff + ramp_frames - 1U) / ramp_frames;
-            if (step == 0)
+            uint32_t step = (abs_diff + BT_RAMP_FRAMES - 1U) / BT_RAMP_FRAMES;
+            if (step == 0 && cur != target)
                 step = 1;
+            unsigned int pos = out->bt_fade_pos;
+            unsigned int len = out->bt_fade_len;
             for (unsigned int f = 0; f < chunk; ++f) {
                 if (cur < target)
                     cur = (target - cur <= step) ? target : (cur + step);
                 else if (cur > target)
                     cur = (cur - target <= step) ? target : (cur - step);
+                uint32_t eff_gain = cur;
+                if (pos < len && len > 0) {
+                    uint32_t fade_q16 = (uint32_t)(((uint64_t)(pos + 1U) * (uint64_t)(pos + 1U) * 65536ULL) /
+                                                   ((uint64_t)len * (uint64_t)len));
+                    if (fade_q16 > 65536U)
+                        fade_q16 = 65536U;
+                    eff_gain = (uint32_t)(((uint64_t)cur * (uint64_t)fade_q16) / 65536ULL);
+                    pos++;
+                }
                 size_t base = (size_t)f * CHANNELS;
-                scaled[base]     = (int32_t)(((int64_t)frames[base] * (int64_t)cur) >> 16);
-                scaled[base + 1] = (int32_t)(((int64_t)frames[base + 1] * (int64_t)cur) >> 16);
+                scaled[base]     = (int32_t)(((int64_t)frames[base] * (int64_t)eff_gain) / 65536LL);
+                scaled[base + 1] = (int32_t)(((int64_t)frames[base + 1] * (int64_t)eff_gain) / 65536LL);
             }
             out->bt_cur_gain_q16 = cur;
-            if (cur == target)
-                out->bt_fade_in = false;
+            out->bt_fade_pos = pos;
             src = scaled;
         }
 
-        unsigned int xrun_retries = 0;
-        unsigned int zero_streak = 0;
-        uint64_t stall_start_ms = 0;
-        unsigned int left = chunk;
-        while (left) {
-            if (abort_cb && abort_cb(abort_ctx))
-                return -1;
-            out->write_calls++;
-            long written = alsa.pcm_writei(out->remote, src, left);
-            if (written == -EAGAIN) {
-                uint64_t now_ms = audio_out_monotonic_ms();
-                if (stall_start_ms == 0) {
-                    stall_start_ms = now_ms;
-                } else if (now_ms - stall_start_ms >= BT_WRITE_STALL_TIMEOUT_MS) {
-                    app_logf("audio_out", "BT PCM write timeout (%llums, nonblock stall)",
-                             (unsigned long long)(now_ms - stall_start_ms));
-                    return -1;
-                }
-                if (abort_cb && abort_cb(abort_ctx))
-                    return -1;
-                int wait_rc = alsa.pcm_wait ? alsa.pcm_wait(out->remote, BT_WRITE_WAIT_MS)
-                                            : (usleep(10000), 0);
-                if (wait_rc < 0) {
-                    if (wait_rc == -EINTR)
-                        continue;
-                    if ((wait_rc == -EPIPE || wait_rc == -ESTRPIPE) && xrun_retries++ < BT_WRITE_RETRIES) {
-                        if (xrun_retries == 1)
-                            app_logf("audio_out", "BT PCM wait err=%s (%d), retrying", strerror(-wait_rc), wait_rc);
-                        (void)alsa.pcm_prepare(out->remote);
-                        continue;
-                    }
-                    app_logf("audio_out", "BT PCM wait failed: %s", strerror(-wait_rc));
-                    return -1;
-                }
-                continue;
-            }
-            if (written == -EPIPE || written == -ESTRPIPE) {
-                if (xrun_retries++ < BT_WRITE_RETRIES) {
-                    if (xrun_retries == 1)
-                        app_logf("audio_out", "BT PCM write err=%s (%ld), retrying", strerror((int)-written), written);
-                    (void)alsa.pcm_prepare(out->remote);
-                    if (abort_cb && abort_cb(abort_ctx))
-                        return -1;
-                    usleep(BT_WRITE_DELAY_US);
-                    continue;
-                }
-                app_logf("audio_out", "BT PCM write failed: %s", strerror((int)-written));
-                return -1;
-            }
-            if (written < 0) {
-                app_logf("audio_out", "BT PCM write failed: %s", strerror((int)-written));
-                return -1;
-            }
-            if (written == 0) {
-                out->zero_returns++;
-                zero_streak++;
-                uint64_t now_ms = audio_out_monotonic_ms();
-                if (stall_start_ms == 0) {
-                    stall_start_ms = now_ms;
-                } else if (now_ms - stall_start_ms >= BT_WRITE_STALL_TIMEOUT_MS) {
-                    app_logf("audio_out", "BT PCM write stalled (0 frames)");
-                    return -1;
-                }
-                if (zero_streak == 1)
-                    app_logf("audio_out", "BT PCM write returned 0 frames, retrying");
-                if (zero_streak >= 2)
-                    (void)alsa.pcm_prepare(out->remote);
-                if (abort_cb && abort_cb(abort_ctx))
-                    return -1;
-                usleep(BT_WRITE_DELAY_US);
-                continue;
-            }
-            if ((unsigned long)written > left)
-                return -1;
-            stall_start_ms = 0;
-            xrun_retries = 0;
-            zero_streak = 0;
-            out->pos_returns++;
-            src += (unsigned int)written * CHANNELS;
-            left -= (unsigned int)written;
-        }
+        if (write_bt_raw(out, src, chunk, abort_cb, abort_ctx,
+                         BT_WRITE_STALL_TIMEOUT_MS, true, out->bt_playing) != 0)
+            return -1;
+
+        out->bt_last_sample[0] = src[(size_t)(chunk - 1U) * CHANNELS];
+        out->bt_last_sample[1] = src[(size_t)(chunk - 1U) * CHANNELS + 1U];
+        out->bt_playing = true;
+        out->bt_last_write_ms = audio_out_monotonic_ms();
 
         frames += chunk * CHANNELS;
         count -= chunk;
@@ -590,8 +744,14 @@ audio_out *audio_out_open_ex(unsigned int preferred_rate, audio_out_abort_fn abo
             out->rate = actual_rate;
             out->bluetooth = true;
             out->bt_cur_gain_q16 = 0;
-            out->bt_gain_init = true;
-            out->bt_fade_in = true;
+            out->bt_gain_init = false;
+            out->bt_fade_pos = 0;
+            out->bt_fade_len = actual_rate / 25U; /* ~40 ms quadratic ease-in */
+            if (out->bt_fade_len < 256U)
+                out->bt_fade_len = 256U;
+            out->bt_prime_silence = (unsigned int)(((uint64_t)actual_rate * BT_PRIME_SILENCE_MS) / 1000ULL);
+            out->bt_playing = false;
+            out->bt_last_write_ms = 0;
             return out;
         }
         if (abort_cb && abort_cb(abort_ctx)) {
@@ -645,7 +805,7 @@ audio_out *audio_out_open_ex(unsigned int preferred_rate, audio_out_abort_fn abo
     out->rate = chosen_rate;
     out->local_unmute_pending = true;
     out->local_fade_pos = 0;
-    out->local_fade_len = chosen_rate / 50U; /* ~20 ms soft fade-in */
+    out->local_fade_len = chosen_rate / 33U; /* ~30 ms quadratic ease-in */
     if (out->local_fade_len < 128U)
         out->local_fade_len = 128U;
     return out;
@@ -671,9 +831,7 @@ void audio_out_trigger_fade_in(audio_out *out)
     if (!out)
         return;
     if (out->bluetooth) {
-        out->bt_cur_gain_q16 = 0;
-        out->bt_gain_init = true;
-        out->bt_fade_in = true;
+        out->bt_fade_pos = 0;
     } else {
         out->local_fade_pos = 0;
     }
@@ -717,9 +875,11 @@ int audio_out_reset(audio_out *out)
 {
     if (!out)
         return -1;
-    out->bt_cur_gain_q16 = 0;
-    out->bt_gain_init = true;
-    out->bt_fade_in = true;
+    out->bt_fade_pos = 0;
+    out->bt_playing = false;
+    out->bt_prime_silence = (unsigned int)(((uint64_t)out->rate * BT_PRIME_SILENCE_MS) / 1000ULL);
+    out->bt_last_sample[0] = 0;
+    out->bt_last_sample[1] = 0;
     out->local_fade_pos = 0;
     if (out->bluetooth) {
         (void)alsa.pcm_drop(out->remote);
