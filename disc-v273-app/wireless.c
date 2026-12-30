@@ -74,6 +74,7 @@ static int start_proc(wireless_proc_t *p, const char *script_name, const char *a
         return -1;
     }
     if (pid == 0) {
+        (void)setpgid(0, 0);
         dup2(sv[1], STDIN_FILENO);
         dup2(sv[1], STDOUT_FILENO);
         close(sv[0]);
@@ -140,6 +141,7 @@ static void stop_proc(wireless_proc_t *p, int wait_ms)
         }
         if (p->pid > 0) {
             used_kill = true;
+            (void)kill(-p->pid, SIGKILL);
             kill(p->pid, SIGKILL);
             waitpid(p->pid, NULL, 0);
             p->pid = -1;
@@ -365,7 +367,8 @@ static void poll_proc(wireless_proc_t *p)
             app_logf("wireless", "%s helper exited (status=0x%x)", p->is_bt ? "BT" : "Wi-Fi", status);
             if (event_cb)
                 event_cb(p->is_bt, "EXITED", "");
-        } else if (p->stopping && (uint32_t)(wl_mono_ms() - p->stop_at_ms) >= 3000U) {
+        } else if (p->stopping && (uint32_t)(wl_mono_ms() - p->stop_at_ms) >= 4500U) {
+            (void)kill(-p->pid, SIGKILL);
             kill(p->pid, SIGKILL);
             p->stop_at_ms = wl_mono_ms();
         }
@@ -473,9 +476,9 @@ static void send_bt_check_locked_or_main(void)
 
 void wireless_check_bt_link(void)
 {
-    bool conn = false;
-    app_get_bt_state(NULL, NULL, &conn, NULL, 0, NULL, 0);
-    if (conn)
+    bool ready = false, conn = false;
+    app_get_bt_state(NULL, &ready, &conn, NULL, 0, NULL, 0);
+    if (ready || conn)
         send_bt_check_locked_or_main();
 }
 

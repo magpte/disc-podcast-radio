@@ -22,7 +22,7 @@ stop_child() {
     if [ -n "$1" ]; then
         kill "$1" 2>/dev/null
         _i=0
-        while [ "$_i" -lt 12 ]; do
+        while [ "$_i" -lt 6 ]; do
             kill -0 "$1" 2>/dev/null || break
             usleep 50000
             _i=$((_i + 1))
@@ -38,9 +38,11 @@ cleanup() {
     if [ -n "$bt_power" ]; then
         stop_child "$audio_pid"
         stop_child "$bluez_pid"
+        killall -9 bluetoothctl bluealsa bluetoothd 2>/dev/null
         hciconfig hci0 down 2>/dev/null
         usleep 100000
         stop_child "$radio_pid"
+        killall -9 brcm_patchram_plus hciattach 2>/dev/null
         usleep 150000
         printf '0\n' > "$bt_power"
         usleep 100000
@@ -59,7 +61,11 @@ bluetooth_start() {
     bt_patch=/lib/firmware/bt_bcm/BCM4343A1_001.002.009.1026.1055.hcd
     [ -r "$bt_patch" ] || fail "Bluetooth firmware missing"
     if pidof bluetoothd bluealsa brcm_patchram_plus hciattach >/dev/null 2>&1; then
-        fail "Bluetooth already running"
+        killall bluealsa bluetoothd brcm_patchram_plus hciattach 2>/dev/null
+        usleep 200000
+        killall -9 bluealsa bluetoothd brcm_patchram_plus hciattach 2>/dev/null
+        hciconfig hci0 down 2>/dev/null
+        usleep 100000
     fi
     mkfifo "$work_dir/bt-input" || fail "Cannot create BT fifo"
     for device in /sys/class/rfkill/rfkill*; do
@@ -271,6 +277,33 @@ bluetooth_check_link() {
                     ;;
             esac
         fi
+    elif command -v bluealsa-cli >/dev/null 2>&1; then
+        pcm_path=$(bluealsa-cli list-pcms 2>/dev/null | grep '/a2dpsrc/sink$' | head -n 1)
+        mac_u=$(printf '%s\n' "$pcm_path" | sed -n 's|.*/dev_\([0-9A-Fa-f_]*\)/a2dpsrc/sink$|\1|p' | tr '_' ':')
+        case "$mac_u" in
+            ??:??:??:??:??:??)
+                case "$mac_u" in
+                    *[!0-9a-fA-F:]*) ;;
+                    *)
+                        bt_link=$mac_u
+                        address=$mac_u
+                        dev_name=
+                        if [ -r "$work_dir/paired" ]; then
+                            dev_name=$(awk -v m="$mac_u" '/^Device [[:xdigit:]:]+ / && tolower($2) == tolower(m) {
+                                sub(/^Device [^ ]+ /, "")
+                                gsub(/[[:cntrl:]]/, " ")
+                                print
+                                exit
+                            }' "$work_dir/paired")
+                        fi
+                        emit NAME "$dev_name"
+                        emit LINK "$mac_u"
+                        emit STATUS "已连接 ${dev_name:-$mac_u}"
+                        emit_active_codec
+                        ;;
+                esac
+                ;;
+        esac
     fi
     emit CHECK_OK ""
 }
