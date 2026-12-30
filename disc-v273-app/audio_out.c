@@ -516,6 +516,7 @@ static void *bt_sil_thread_main(void *arg)
             continue;
         }
         if (wr == -EPIPE || wr == -ESTRPIPE) {
+            (void)alsa.pcm_drop(out->remote);
             (void)alsa.pcm_prepare(out->remote);
             continue;
         }

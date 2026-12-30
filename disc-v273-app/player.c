@@ -1656,6 +1656,15 @@ written_ok:
             }
         }
 
+        if (*out_ptr) {
+            if (audio_out_is_bluetooth(*out_ptr)) {
+                audio_out_soft_silence(*out_ptr, 50U);
+            } else {
+                audio_out_close(*out_ptr);
+                *out_ptr = NULL;
+            }
+        }
+
         if (fdec)
             ff_dec_close(fdec);
         else
