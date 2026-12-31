@@ -1,5 +1,9 @@
 #include "dsee_config.h"
 #include "dsee_kern.h"
+#include "dsee_math.h"
+#include "dsee_prof.h"
+#include "madd4_probe.h"
+#include "msa_probe.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -14,6 +18,12 @@
 #include <strings.h>
 #include <time.h>
 #include <unistd.h>
+
+#if defined(__linux__)
+#include <sys/auxv.h>
+#endif
+
+#define HWCAP_MIPS_MSA_BIT (1UL << 1)
 
 #ifndef DSEE_BENCH_HOST
 #include "disc_hw.h"
@@ -96,7 +106,21 @@ typedef struct {
 } bat_snap_t;
 
 typedef struct {
+    char label[40];
+    double audio_s;
+    double wall_ms;
+    double acct_ms;
+    uint64_t hops;
+    uint64_t ns[DSEE_PROF_COUNT];
+    bool ok;
+} stage_prof_result_t;
+
+typedef struct {
     char cpu_model[64];
+    char cpu_ases[128];
+    bool cpu_has_msa_str;
+    unsigned long hwcap;
+    bool hwcap_msa_bit;
     int cpu_cores;
     double bogomips;
     unsigned long rss_kb;
@@ -105,14 +129,19 @@ typedef struct {
     int s32_f76_max_lsb;
     int s32_2x_max_lsb;
     int s32_heq_max_lsb;
+    uint64_t timer_overhead_ns;
     bat_snap_t bat_before;
     bat_snap_t bat_after;
     bench_result_t benches[5];
     int bench_count;
+    stage_prof_result_t profiles[4];
+    int profile_count;
+    msa_probe_result_t msa;
+    madd4_probe_result_t madd4;
     delay_result_t delays[6];
     int delay_count;
     bool gate_pass;
-    char report[4096];
+    char report[16384];
 } bench_suite_t;
 
 typedef struct {
@@ -183,14 +212,55 @@ static unsigned long read_rss_kb(void)
     return (rss * (unsigned long)ps) / 1024UL;
 }
 
-static void read_cpuinfo(char *model, size_t msz, int *cores, double *bogo)
+static bool token_present(const char *haystack, const char *tok)
+{
+    if (!haystack || !tok || !tok[0])
+        return false;
+    size_t tlen = strlen(tok);
+    const char *p = haystack;
+    while (*p) {
+        while (*p == ' ' || *p == '\t')
+            ++p;
+        if (!*p)
+            break;
+        const char *end = p;
+        while (*end && *end != ' ' && *end != '\t')
+            ++end;
+        if ((size_t)(end - p) == tlen && strncasecmp(p, tok, tlen) == 0)
+            return true;
+        p = end;
+    }
+    return false;
+}
+
+static void read_cpuinfo(char *model, size_t msz, char *ases, size_t asz,
+                         bool *has_msa_str, unsigned long *hwcap_out,
+                         bool *hwcap_msa_out, int *cores, double *bogo)
 {
     snprintf(model, msz, "unknown");
+    if (ases && asz > 0)
+        ases[0] = '\0';
+    if (has_msa_str)
+        *has_msa_str = false;
     *cores = 1;
     *bogo = 0.0;
     long on = sysconf(_SC_NPROCESSORS_ONLN);
     if (on > 0)
         *cores = (int)on;
+
+    unsigned long hwcap = 0;
+#if defined(__linux__)
+    hwcap = getauxval(AT_HWCAP);
+#endif
+    if (hwcap_out)
+        *hwcap_out = hwcap;
+    if (hwcap_msa_out) {
+#if defined(__mips__)
+        *hwcap_msa_out = (hwcap & HWCAP_MIPS_MSA_BIT) != 0;
+#else
+        *hwcap_msa_out = false;
+#endif
+    }
 
     FILE *fp = fopen("/proc/cpuinfo", "r");
     if (!fp)
@@ -198,6 +268,7 @@ static void read_cpuinfo(char *model, size_t msz, int *cores, double *bogo)
     char line[256];
     int parsed_cores = 0;
     bool got_model = false;
+    bool got_ases = false;
     while (fgets(line, sizeof(line), fp)) {
         char *colon = strchr(line, ':');
         if (!colon)
@@ -207,7 +278,8 @@ static void read_cpuinfo(char *model, size_t msz, int *cores, double *bogo)
         while (*val == ' ' || *val == '\t')
             val++;
         size_t vl = strlen(val);
-        while (vl > 0 && (val[vl - 1] == '\n' || val[vl - 1] == '\r'))
+        while (vl > 0 && (val[vl - 1] == '\n' || val[vl - 1] == '\r' ||
+                          val[vl - 1] == ' ' || val[vl - 1] == '\t'))
             val[--vl] = '\0';
         if (strstr(line, "processor") == line) {
             parsed_cores++;
@@ -217,6 +289,12 @@ static void read_cpuinfo(char *model, size_t msz, int *cores, double *bogo)
                     strstr(line, "system type") == line)) {
             snprintf(model, msz, "%s", val);
             got_model = true;
+        } else if (!got_ases && strstr(line, "ASEs implemented") == line) {
+            if (ases && asz > 0)
+                snprintf(ases, asz, "%s", val);
+            if (has_msa_str)
+                *has_msa_str = token_present(val, "msa");
+            got_ases = true;
         } else if (*bogo <= 0.0 &&
                    (strstr(line, "BogoMIPS") == line ||
                     strstr(line, "bogomips") == line)) {
@@ -571,6 +649,282 @@ static void rep_append(char *buf, size_t cap, size_t *pos, const char *fmt, ...)
     *pos += ((size_t)n < rem) ? (size_t)n : rem;
 }
 
+static const char *const k_prof_names[DSEE_PROF_COUNT] = {
+    "heq",
+    "cvt",
+    "f76_biquad",
+    "f76_energy",
+    "f76_env",
+    "f76_gain",
+    "f76_synth",
+    "f76_misc",
+    "f80_up_low",
+    "f80_up_high",
+    "f80_bq_fir",
+    "f80_gain_dec",
+    "f80_misc",
+};
+
+static uint64_t measure_timer_overhead_ns(void)
+{
+#ifdef DSEE_PROFILE_STAGES
+    volatile uint64_t sink = 0;
+    const int n = 20000;
+    uint64_t t0 = dsee_prof_now_ns();
+    for (int i = 0; i < n; ++i)
+        sink += dsee_prof_now_ns();
+    uint64_t dt = dsee_prof_now_ns() - t0;
+    (void)sink;
+    return dt / (uint64_t)n;
+#else
+    return 0ULL;
+#endif
+}
+
+static void run_one_stage_profile(const bench_case_t *bc, bool quick, stage_prof_result_t *res)
+{
+    memset(res, 0, sizeof(*res));
+    snprintf(res->label, sizeof(res->label), "%s", bc->label);
+
+    dsee_sess_t s;
+    if (sess_open(&s, bc->in_fs, bc->out_fs, bc->codec, bc->kbps, 16, 0) != 0)
+        return;
+
+    double secs = quick ? 2.0 : 20.0;
+    int hops_total = (int)(secs * (double)s.cfg.src / (double)s.cfg.rs_in);
+    int chunk = BENCH_CHUNK_HOPS;
+
+    int32_t *in_pcm = malloc((size_t)chunk * (size_t)s.n_in * sizeof(int32_t));
+    int32_t *out_pcm = malloc((size_t)chunk * (size_t)s.n_out * sizeof(int32_t));
+    if (!in_pcm || !out_pcm) {
+        free(in_pcm);
+        free(out_pcm);
+        sess_close(&s);
+        return;
+    }
+
+    sig_gen_t g;
+    sig_gen_init(&g, s.cfg.src);
+    double wall_s = 0.0;
+    int done = 0;
+
+#ifdef DSEE_PROFILE_STAGES
+    dsee_prof_reset(1);
+#endif
+    while (done + chunk <= hops_total) {
+        sig_gen_fill(&g, in_pcm, chunk * s.cfg.rs_in);
+        double t0 = now_sec();
+        int rc = dsee_process_i32_s32(s.mem, s.ring0, s.ring1, s.hist0, s.hist1,
+                                      &s.lag, &s.hidx, s.delay, s.gain, in_pcm,
+                                      chunk, s.n_in, s.n_out,
+                                      s.cfg.rs_in, s.cfg.rs_out, out_pcm);
+        wall_s += now_sec() - t0;
+        if (rc != 0) {
+#ifdef DSEE_PROFILE_STAGES
+            dsee_prof_reset(0);
+#endif
+            free(in_pcm);
+            free(out_pcm);
+            sess_close(&s);
+            return;
+        }
+        done += chunk;
+    }
+
+    uint64_t acct_ns = 0;
+#ifdef DSEE_PROFILE_STAGES
+    res->hops = g_dsee_prof.hops;
+    for (int i = 0; i < DSEE_PROF_COUNT; ++i) {
+        res->ns[i] = g_dsee_prof.ns[i];
+        acct_ns += g_dsee_prof.ns[i];
+    }
+    dsee_prof_reset(0);
+#endif
+
+    res->audio_s = (double)done * (double)s.cfg.rs_in / (double)s.cfg.src;
+    res->wall_ms = wall_s * 1000.0;
+    res->acct_ms = (double)acct_ns * 1e-6;
+    res->ok = true;
+
+    free(in_pcm);
+    free(out_pcm);
+    sess_close(&s);
+}
+
+static __attribute__((noinline)) void nomadd4_probe_kernel(const float *in_l, const float *in_r,
+                                                           const float *coefs, const float *sig,
+                                                           int n, int iters,
+                                                           float *out_buf, float out4[4])
+{
+    const double ec0 = (double)(-1.73472576f);
+    const double ec1 = (double)(0.76600660f);
+    const double ec2 = (double)(-1.73472576f);
+    const double ec3 = (double)(0.76600660f);
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float wl1 = 0.0f, wl2 = 0.0f, wr1 = 0.0f, wr2 = 0.0f;
+
+    for (int it = 0; it < iters; ++it) {
+        for (int k = 0; k < 20; ++k) {
+            float s = sig[k];
+            const float *c = coefs + k * 4;
+            a0 = dsee_fmaf(c[0], s, a0);
+            a1 = dsee_fmaf(c[1], s, a1);
+            a2 = dsee_fmaf(c[2], s, a2);
+            a3 = dsee_fmaf(c[3], s, a3);
+        }
+        a0 *= 0.5f;
+        a1 *= 0.5f;
+        a2 *= 0.5f;
+        a3 *= 0.5f;
+
+        for (int i = 0; i < n; ++i) {
+            float wfl = (float)((double)in_l[i] - ec2 * (double)wl1 - ec3 * (double)wl2);
+            out_buf[i] = (float)(ec0 * (double)wl1 + (double)wfl + ec1 * (double)wl2);
+            wl2 = wl1;
+            wl1 = wfl;
+
+            float wfr = (float)((double)in_r[i] - ec2 * (double)wr1 - ec3 * (double)wr2);
+            out_buf[n + i] = (float)(ec0 * (double)wr1 + (double)wfr + ec1 * (double)wr2);
+            wr2 = wr1;
+            wr1 = wfr;
+        }
+    }
+
+    out4[0] = a0;
+    out4[1] = a1;
+    out4[2] = a2;
+    out4[3] = a3;
+}
+
+static int bench_float_ulp_diff(float a, float b)
+{
+    if (isnan(a) && isnan(b))
+        return 0;
+    if (isnan(a) || isnan(b))
+        return 0x7fffffff;
+    if (a == 0.0f && b == 0.0f)
+        return 0;
+    int32_t ia, ib;
+    memcpy(&ia, &a, 4);
+    memcpy(&ib, &b, 4);
+    if (ia < 0)
+        ia = (int32_t)(0x80000000u - (uint32_t)ia);
+    if (ib < 0)
+        ib = (int32_t)(0x80000000u - (uint32_t)ib);
+    int64_t d = (int64_t)ia - (int64_t)ib;
+    if (d < 0)
+        d = -d;
+    return (d > 0x7fffffffLL) ? 0x7fffffff : (int)d;
+}
+
+static volatile float g_madd4_sink;
+
+__attribute__((noinline)) void msa_scalar_mac4_ref(const float *coefs, const float *sig,
+                                                   int iters, float out[4])
+{
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (int it = 0; it < iters; ++it) {
+        for (int k = 0; k < 20; ++k) {
+            float s = sig[k];
+            const float *c = coefs + k * 4;
+            a0 = dsee_fmaf(c[0], s, a0);
+            a1 = dsee_fmaf(c[1], s, a1);
+            a2 = dsee_fmaf(c[2], s, a2);
+            a3 = dsee_fmaf(c[3], s, a3);
+        }
+        a0 *= 0.5f;
+        a1 *= 0.5f;
+        a2 *= 0.5f;
+        a3 *= 0.5f;
+    }
+    out[0] = a0;
+    out[1] = a1;
+    out[2] = a2;
+    out[3] = a3;
+}
+
+__attribute__((noinline)) void msa_scalar_biquad_df1_ref(float *buf, int n,
+                                                         double ec0, double ec1,
+                                                         double ec2, double ec3,
+                                                         float *w1, float *w2)
+{
+    float x1 = *w1;
+    float x2 = *w2;
+    for (int i = 0; i < n; ++i) {
+        float wf = (float)((double)buf[i] - ec2 * (double)x1 - ec3 * (double)x2);
+        if ((double)wf > -1.0e-40 && (double)wf < 1.0e-40)
+            wf = 0.0f;
+        buf[i] = (float)(ec0 * (double)x1 + (double)wf + ec1 * (double)x2);
+        x2 = x1;
+        x1 = wf;
+    }
+    *w1 = x1;
+    *w2 = x2;
+}
+
+__attribute__((noinline)) void msa_scalar_rot180_ref(unsigned int *dst, const unsigned int *src)
+{
+    const size_t pixels = 360U * 360U;
+    for (size_t i = 0; i < pixels; ++i)
+        dst[pixels - 1U - i] = src[i];
+}
+
+static void run_madd4_probe(bool quick, madd4_probe_result_t *out)
+{
+    memset(out, 0, sizeof(*out));
+#ifdef __mips__
+    out->compiled_mips = true;
+#else
+    out->compiled_mips = false;
+#endif
+    const int n = 128;
+    const int iters = quick ? 5000 : 50000;
+    out->iters = iters;
+
+    float in_l[128], in_r[128], coefs[80], sig[20];
+    float out_ref[256], out_m4[256], a_ref[4], a_m4[4];
+    uint32_t rng = 0x11223344u;
+    for (int i = 0; i < n; ++i) {
+        rng = rng * 1664525u + 1013904223u;
+        in_l[i] = ((float)(int32_t)rng) * (0.5f / 2147483648.0f);
+        rng = rng * 1664525u + 1013904223u;
+        in_r[i] = ((float)(int32_t)rng) * (0.5f / 2147483648.0f);
+    }
+    for (int i = 0; i < 80; ++i) {
+        rng = rng * 1664525u + 1013904223u;
+        coefs[i] = ((float)(int32_t)rng) * (0.25f / 2147483648.0f);
+    }
+    for (int i = 0; i < 20; ++i) {
+        rng = rng * 1664525u + 1013904223u;
+        sig[i] = ((float)(int32_t)rng) * (0.75f / 2147483648.0f);
+    }
+
+    double t0 = now_sec();
+    nomadd4_probe_kernel(in_l, in_r, coefs, sig, n, iters, out_ref, a_ref);
+    out->nomadd4_ms = (now_sec() - t0) * 1000.0;
+    g_madd4_sink = out_ref[0] + a_ref[0];
+
+    t0 = now_sec();
+    madd4_probe_kernel(in_l, in_r, coefs, sig, n, iters, out_m4, a_m4);
+    out->madd4_ms = (now_sec() - t0) * 1000.0;
+    g_madd4_sink += out_m4[0] + a_m4[0];
+
+    int max_ulp = 0;
+    for (int i = 0; i < 2 * n; ++i) {
+        int u = bench_float_ulp_diff(out_ref[i], out_m4[i]);
+        if (u > max_ulp)
+            max_ulp = u;
+    }
+    for (int i = 0; i < 4; ++i) {
+        int u = bench_float_ulp_diff(a_ref[i], a_m4[i]);
+        if (u > max_ulp)
+            max_ulp = u;
+    }
+    out->max_ulp = max_ulp;
+    out->ok = (max_ulp == 0);
+}
+
 static void format_suite_report(bench_suite_t *su, bool quick)
 {
     size_t pos = 0;
@@ -580,10 +934,14 @@ static void format_suite_report(bench_suite_t *su, bool quick)
     rep_append(su->report, cap, &pos,
                "=== DSEE HX Stage 0 Bench (%s) ===\n"
                "CPU : %s (%d cores, BogoMIPS %.2f)\n"
+               "ISA : ASEs=[%s] (cpuinfo_msa=%d)  AT_HWCAP=0x%lx (hwcap_msa_bit=%d)\n"
                "MEM : dsee_mem_size=%d (%s) | RSS=%lu KiB\n"
                "CHK : s32_vs_f32 max_lsb: f76=%d  2x=%d  heq_q31_vs_f32=%d\n",
-               quick ? "quick 4s" : "full 30s/15s",
+               quick ? "quick 4s" : "full 60s/30s",
                su->cpu_model, su->cpu_cores, su->bogomips,
+               su->cpu_ases[0] ? su->cpu_ases : "none",
+               su->cpu_has_msa_str ? 1 : 0,
+               su->hwcap, su->hwcap_msa_bit ? 1 : 0,
                su->mem_size, su->mem_size_ok ? "OK" : "MISMATCH", su->rss_kb,
                su->s32_f76_max_lsb, su->s32_2x_max_lsb, su->s32_heq_max_lsb);
 
@@ -611,6 +969,81 @@ static void format_suite_report(bench_suite_t *su, bool quick)
         }
     }
 
+    rep_append(su->report, cap, &pos,
+               "\n[Stage Profile] (timer_overhead=%lluns/call, separate pass)\n",
+               (unsigned long long)su->timer_overhead_ns);
+    for (int i = 0; i < su->profile_count; ++i) {
+        const stage_prof_result_t *pr = &su->profiles[i];
+        if (!pr->ok) {
+            rep_append(su->report, cap, &pos, "  %s: FAILED\n", pr->label);
+            continue;
+        }
+        double denom = (pr->acct_ms > 0.0) ? pr->acct_ms : 1.0;
+        rep_append(su->report, cap, &pos,
+                   "  %s (%.2fs, %llu hops, wall=%.1fms acct=%.1fms):\n",
+                   pr->label, pr->audio_s, (unsigned long long)pr->hops,
+                   pr->wall_ms, pr->acct_ms);
+        for (int s = 0; s < DSEE_PROF_COUNT; ++s) {
+            if (pr->ns[s] == 0)
+                continue;
+            double ms = (double)pr->ns[s] * 1e-6;
+            rep_append(su->report, cap, &pos, "    %-13s %8.2fms  (%5.1f%%)\n",
+                       k_prof_names[s], ms, 100.0 * ms / denom);
+        }
+    }
+
+    const msa_probe_result_t *m = &su->msa;
+    rep_append(su->report, cap, &pos, "\n[MSA 128-bit & FB Probe]\n");
+    if (!m->compiled_with_msa) {
+        rep_append(su->report, cap, &pos,
+                   "  MSA Probe: SKIP (non-MSA build)\n"
+                   "  scalar_mac4=%.2fms (%d iters)  scalar_bq=%.2fms (%d hops)\n"
+                   "  fb_memcpy=%.2fms  fb_scalar_rot180=%.2fms (%d x 518400B)\n",
+                   m->scalar_mac4_ms, m->mac_iters, m->scalar_bq_ms, m->bq_hops,
+                   m->fb_memcpy_ms, m->fb_scalar_rot180_ms, m->fb_iters);
+    } else if (m->sigill) {
+        rep_append(su->report, cap, &pos, "  MSA Probe: SIGILL (CPU rejected MSA instruction)\n");
+    } else {
+        bool msa_pass = m->executed && m->int_ok && m->f32_ok && m->f64_ok && m->bq_ok && m->fb_ok;
+        rep_append(su->report, cap, &pos,
+                   "  MSA Probe: %s (int=%d f32=%d(ulp=%d) f64=%d(ulp=%d) bq=%d(ulp=%d) fb=%d)\n",
+                   msa_pass ? "PASS" : "FAIL",
+                   m->int_ok ? 1 : 0,
+                   m->f32_ok ? 1 : 0, m->f32_max_ulp,
+                   m->f64_ok ? 1 : 0, m->f64_max_ulp,
+                   m->bq_ok ? 1 : 0, m->bq_max_ulp,
+                   m->fb_ok ? 1 : 0);
+        rep_append(su->report, cap, &pos,
+                   "  mac4 (%d iters): scalar=%.2fms  fmadd.w=%.2fms (%.2fx)  fmadd.d=%.2fms (%.2fx)\n",
+                   m->mac_iters, m->scalar_mac4_ms,
+                   m->msa_f32_mac4_ms, m->msa_f32_mac4_ms > 0.0 ? m->scalar_mac4_ms / m->msa_f32_mac4_ms : 0.0,
+                   m->msa_f64_mac4_ms, m->msa_f64_mac4_ms > 0.0 ? m->scalar_mac4_ms / m->msa_f64_mac4_ms : 0.0);
+        rep_append(su->report, cap, &pos,
+                   "  bq_v2f64(w/cvt, %d hops): scalar=%.2fms  msa=%.2fms (%.2fx)\n",
+                   m->bq_hops, m->scalar_bq_ms, m->msa_bq_v2f64_ms,
+                   m->msa_bq_v2f64_ms > 0.0 ? m->scalar_bq_ms / m->msa_bq_v2f64_ms : 0.0);
+        rep_append(su->report, cap, &pos,
+                   "  fb (%d x 518400B): memcpy=%.2fms  msa_copy=%.2fms (%.2fx)  rot180_sc=%.2fms  rot180_msa=%.2fms (%.2fx)\n",
+                   m->fb_iters, m->fb_memcpy_ms, m->fb_msa_copy_ms,
+                   m->fb_msa_copy_ms > 0.0 ? m->fb_memcpy_ms / m->fb_msa_copy_ms : 0.0,
+                   m->fb_scalar_rot180_ms, m->fb_msa_rot180_ms,
+                   m->fb_msa_rot180_ms > 0.0 ? m->fb_scalar_rot180_ms / m->fb_msa_rot180_ms : 0.0);
+    }
+
+    const madd4_probe_result_t *m4 = &su->madd4;
+    rep_append(su->report, cap, &pos, "\n[MIPS32r2 madd4 Probe]\n");
+    if (!m4->compiled_mips) {
+        rep_append(su->report, cap, &pos,
+                   "  MADD4 Probe: SKIP (non-MIPS build, ref=%.2fms %d iters)\n",
+                   m4->nomadd4_ms, m4->iters);
+    } else {
+        rep_append(su->report, cap, &pos,
+                   "  MADD4 Probe: %s (max_ulp=%d, %d iters: nomadd4=%.2fms  madd4=%.2fms  %.2fx)\n",
+                   m4->ok ? "PASS" : "FAIL", m4->max_ulp, m4->iters,
+                   m4->nomadd4_ms, m4->madd4_ms,
+                   m4->madd4_ms > 0.0 ? m4->nomadd4_ms / m4->madd4_ms : 0.0);
+    }
+
     rep_append(su->report, cap, &pos, "\n[Impulse Group Delay (-90dB re peak)]\n");
 
     for (int i = 0; i < su->delay_count; ++i) {
@@ -634,11 +1067,11 @@ static void format_suite_report(bench_suite_t *su, bool quick)
 static void run_suite(bench_suite_t *su, bool quick, suite_progress_fn prog, void *ud)
 {
     static const bench_case_t k_benches[5] = {
-        {"F76 MP3 128k 44.1k",   44100,  44100, "mp3", 128, 30.0, 4.0, true},
-        {"F76 AAC  64k 48.0k",   48000,  48000, "aac",  64, 30.0, 4.0, true},
-        {"2x  MP3 128k 88.2k",   44100,  88200, "mp3", 128, 30.0, 4.0, false},
-        {"2x  AAC  64k 96.0k",   48000,  96000, "aac",  64, 30.0, 4.0, false},
-        {"4x  MP3 128k 176.4k",  44100, 176400, "mp3", 128, 15.0, 4.0, false},
+        {"F76 MP3 128k 44.1k",   44100,  44100, "mp3", 128, 60.0, 4.0, true},
+        {"F76 AAC  64k 48.0k",   48000,  48000, "aac",  64, 60.0, 4.0, true},
+        {"2x  MP3 128k 88.2k",   44100,  88200, "mp3", 128, 60.0, 4.0, false},
+        {"2x  AAC  64k 96.0k",   48000,  96000, "aac",  64, 60.0, 4.0, false},
+        {"4x  MP3 128k 176.4k",  44100, 176400, "mp3", 128, 30.0, 4.0, false},
     };
     static const delay_case_t k_delays[6] = {
         {"HEQ 44.1k",            44100,  44100, "flac", 900},
@@ -650,14 +1083,20 @@ static void run_suite(bench_suite_t *su, bool quick, suite_progress_fn prog, voi
     };
 
     memset(su, 0, sizeof(*su));
-    read_cpuinfo(su->cpu_model, sizeof(su->cpu_model), &su->cpu_cores, &su->bogomips);
+#ifdef DSEE_PROFILE_STAGES
+    dsee_prof_reset(0);
+#endif
+    read_cpuinfo(su->cpu_model, sizeof(su->cpu_model),
+                 su->cpu_ases, sizeof(su->cpu_ases), &su->cpu_has_msa_str,
+                 &su->hwcap, &su->hwcap_msa_bit,
+                 &su->cpu_cores, &su->bogomips);
     read_battery(&su->bat_before);
 
     su->mem_size = dsee_mem_size();
     su->mem_size_ok = (su->mem_size == DSEE_EXPECTED_MEM_SIZE);
 
     if (prog)
-        prog("Self-checking s32 vs f32...", 5, ud);
+        prog("Self-checking s32 vs f32...", 3, ud);
     su->s32_f76_max_lsb = check_s32_vs_f32(44100, 44100, "mp3", 128);
     su->s32_2x_max_lsb = check_s32_vs_f32(44100, 88200, "mp3", 128);
     su->s32_heq_max_lsb = check_s32_vs_f32(44100, 44100, "flac", 900);
@@ -665,12 +1104,30 @@ static void run_suite(bench_suite_t *su, bool quick, suite_progress_fn prog, voi
     su->bench_count = 5;
     for (int i = 0; i < 5; ++i) {
         if (prog)
-            prog(k_benches[i].label, 10 + i * 16, ud);
+            prog(k_benches[i].label, 6 + i * 11, ud);
         run_one_bench(&k_benches[i], quick, &su->benches[i]);
     }
 
     if (prog)
-        prog("Measuring impulse delays...", 92, ud);
+        prog("Profiling DSEE stages...", 62, ud);
+    su->timer_overhead_ns = measure_timer_overhead_ns();
+    su->profile_count = 4;
+    for (int i = 0; i < 4; ++i) {
+        if (prog)
+            prog(k_benches[i].label, 64 + i * 5, ud);
+        run_one_stage_profile(&k_benches[i], quick, &su->profiles[i]);
+    }
+
+    if (prog)
+        prog("Running MSA 128-bit & FB probe...", 84, ud);
+    msa_probe_run(quick, &su->msa);
+
+    if (prog)
+        prog("Running MIPS32r2 madd4 probe...", 90, ud);
+    run_madd4_probe(quick, &su->madd4);
+
+    if (prog)
+        prog("Measuring impulse delays...", 95, ud);
     su->delay_count = 6;
     for (int i = 0; i < 6; ++i)
         run_impulse_probe(&k_delays[i], &su->delays[i]);
@@ -1159,7 +1616,7 @@ static int run_gui(void)
     lv_obj_set_style_text_font(body, &lv_font_montserrat_12, 0);
     lv_label_set_long_mode(body, LV_LABEL_LONG_WRAP);
     lv_obj_align(body, LV_ALIGN_TOP_LEFT, 14, 86);
-    lv_label_set_text(body, "Running DSP speed + impulse delay checks.\nPlease wait ~2 minutes...");
+    lv_label_set_text(body, "Running DSP speed (60s/30s), stage profile,\nMSA/madd4 & FB probes. Wait ~2-3 minutes...");
 
     lv_obj_t *btn_rerun = lv_btn_create(scr);
     lv_obj_set_size(btn_rerun, 130, 40);
@@ -1220,15 +1677,24 @@ static int run_gui(void)
                                   g_suite.gate_pass ? "PASS" : "FAIL");
             lv_obj_set_style_text_color(status,
                 g_suite.gate_pass ? lv_color_hex(0x4ade80) : lv_color_hex(0xf87171), 0);
-            char summary[1024];
+            const msa_probe_result_t *mp = &g_suite.msa;
+            const char *msa_st = !mp->compiled_with_msa ? "SKIP" :
+                                 mp->sigill ? "SIGILL" :
+                                 (mp->executed && mp->int_ok && mp->f32_ok &&
+                                  mp->f64_ok && mp->bq_ok && mp->fb_ok) ? "PASS" : "FAIL";
+            const char *m4_st = !g_suite.madd4.compiled_mips ? "SKIP" :
+                                g_suite.madd4.ok ? "PASS" : "FAIL";
+            double mac_sp = (mp->msa_f32_mac4_ms > 0.0) ? (mp->scalar_mac4_ms / mp->msa_f32_mac4_ms) : 0.0;
+            double bq_sp = (mp->msa_bq_v2f64_ms > 0.0) ? (mp->scalar_bq_ms / mp->msa_bq_v2f64_ms) : 0.0;
+            double fb_sp = (mp->fb_msa_rot180_ms > 0.0) ? (mp->fb_scalar_rot180_ms / mp->fb_msa_rot180_ms) : 0.0;
+            char summary[1280];
             snprintf(summary, sizeof(summary),
                      "F76 44k: %.1f%% (%.1fx)  48k: %.1f%% (%.1fx)\n"
                      "2x  88k: %.1f%% (%.1fx)  96k: %.1f%% (%.1fx)\n"
-                     "4x 176k: %.1f%% (%.1fx)\n"
-                     "RSS: %lu KiB  mem:%d (%s)\n"
-                     "s32==f32 lsb: f76=%d 2x=%d\n"
-                     "Delay F76 44k: %df (%.1fms) fl=%dh\n"
-                     "Delay 2x  88k: %df (%.1fms) fl=%dh\n"
+                     "4x 176k: %.1f%% (%.1fx)  RSS:%lu KiB\n"
+                     "MSA:%s (mac:%.1fx bq:%.1fx rot:%.1fx)\n"
+                     "MADD4:%s (%.2fx)  hwcap:%d cpuinfo:%d\n"
+                     "s32==f32 lsb: f76=%d 2x=%d mem:%s\n"
                      "BAT: %d%% %dmA %.1fC -> %dmA %.1fC\n"
                      "Report: /tmp/sdcard/dsee_bench_report.txt",
                      g_suite.benches[0].cpu_pct, g_suite.benches[0].xrt,
@@ -1236,12 +1702,14 @@ static int run_gui(void)
                      g_suite.benches[2].cpu_pct, g_suite.benches[2].xrt,
                      g_suite.benches[3].cpu_pct, g_suite.benches[3].xrt,
                      g_suite.benches[4].cpu_pct, g_suite.benches[4].xrt,
-                     g_suite.rss_kb, g_suite.mem_size, g_suite.mem_size_ok ? "OK" : "BAD",
+                     g_suite.rss_kb,
+                     msa_st, mac_sp, bq_sp, fb_sp,
+                     m4_st,
+                     g_suite.madd4.madd4_ms > 0.0 ? g_suite.madd4.nomadd4_ms / g_suite.madd4.madd4_ms : 0.0,
+                     g_suite.hwcap_msa_bit ? 1 : 0,
+                     g_suite.cpu_has_msa_str ? 1 : 0,
                      g_suite.s32_f76_max_lsb, g_suite.s32_2x_max_lsb,
-                     g_suite.delays[2].peak_frame, g_suite.delays[2].peak_ms,
-                     g_suite.delays[2].tail_flush_hops,
-                     g_suite.delays[4].peak_frame, g_suite.delays[4].peak_ms,
-                     g_suite.delays[4].tail_flush_hops,
+                     g_suite.mem_size_ok ? "OK" : "BAD",
                      g_suite.bat_before.bat_cap, g_suite.bat_before.bat_ma,
                      g_suite.bat_before.bat_temp_decic > -500 ? g_suite.bat_before.bat_temp_decic * 0.1 : 0.0,
                      g_suite.bat_after.bat_ma,

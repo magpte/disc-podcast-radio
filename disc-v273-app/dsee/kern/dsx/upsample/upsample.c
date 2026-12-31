@@ -1,5 +1,6 @@
 #include "upsample.h"
 #include "band_frame.h"
+#include "dsee_prof.h"
 #include "dsx.h"
 #include "mem_io.h"
 
@@ -32,29 +33,43 @@ void dsee_f80_pipeline(uint8_t *mem, float *pcm,
         int dst = (int)dsx_ru32(mem, u - 4);
         int buf = src + 8 * n8;
         float *gathered = dsx_pf(mem, buf);
-        for (i = 0; i < n_in_ch; i++)
-            gathered[i] = pcm[i * nslots + k];
+        {
+            DSEE_PROF_START(tp_g);
+            for (i = 0; i < n_in_ch; i++)
+                gathered[i] = pcm[i * nslots + k];
+            DSEE_PROF_END(DSEE_PROF_F80_MISC, tp_g);
+        }
         if (path != DSX_PATH_BYPASS && dsx_ru32(mem, c + F80_OFF_SKIP_UP1) == 0) {
             int n = (int)dsx_ru32(mem, c + F80_OFF_N8);
+            DSEE_PROF_START(tp_ul);
             dsee_upsample(dsx_pf(mem, (int)dsx_ru32(mem, c + F80_OFF_UP1_COEF)), n,
                           up, dsx_pf(mem, src), dsx_pf(mem, dst + 4 * off_up), 0,
                           0);
+            DSEE_PROF_END(DSEE_PROF_F80_UP_LOW, tp_ul);
         }
-        dsee_biquad(dsx_pf(mem, (int)dsx_ru32(mem, c + F80_OFF_BQ_COEF)),
-                    dsx_rf32(mem, c + F80_OFF_BQ_GAIN), dsx_pf(mem, buf + 592),
-                    dsx_pf(mem, buf), dsx_pf(mem, u + 8),
-                    (int)dsx_ru32(mem, c + F80_OFF_BQ_NSEC) << 7);
-        dsx_energy4(dsx_pf(mem, (int)dsx_ru32(mem, c + F80_OFF_ENERGY4_COEF)),
-                    dsx_pf(mem, buf + 512), dsx_pf(mem, u + 16));
-        dsx_energy16(dsx_pf(mem, buf + 592), dsx_pf(mem, u + 32));
-        dsx_agc_f80(mem, c, dsx_pf(mem, u + 16),
-                    dsx_pf(mem, (int)dsx_ru32(mem, u + 4)));
-        dsee_fir21(dsx_pf(mem, (int)dsx_ru32(mem, u + 4)), 4,
-                   dsx_pf(mem, buf + 512),
-                   dsx_pf(mem, u + 4 * (2 * n12 + 9)));
+        {
+            DSEE_PROF_START(tp_bf);
+            dsee_biquad(dsx_pf(mem, (int)dsx_ru32(mem, c + F80_OFF_BQ_COEF)),
+                        dsx_rf32(mem, c + F80_OFF_BQ_GAIN), dsx_pf(mem, buf + 592),
+                        dsx_pf(mem, buf), dsx_pf(mem, u + 8),
+                        (int)dsx_ru32(mem, c + F80_OFF_BQ_NSEC) << 7);
+            dsx_energy4(dsx_pf(mem, (int)dsx_ru32(mem, c + F80_OFF_ENERGY4_COEF)),
+                        dsx_pf(mem, buf + 512), dsx_pf(mem, u + 16));
+            dsx_energy16(dsx_pf(mem, buf + 592), dsx_pf(mem, u + 32));
+            dsx_agc_f80(mem, c, dsx_pf(mem, u + 16),
+                        dsx_pf(mem, (int)dsx_ru32(mem, u + 4)));
+            dsee_fir21(dsx_pf(mem, (int)dsx_ru32(mem, u + 4)), 4,
+                       dsx_pf(mem, buf + 512),
+                       dsx_pf(mem, u + 4 * (2 * n12 + 9)));
+            DSEE_PROF_END(DSEE_PROF_F80_BIQUAD_FIR, tp_bf);
+        }
     }
-    dsx_band_gain_f80(mem, c);
-    dsx_input_decode(mem, c);
+    {
+        DSEE_PROF_START(tp_gd);
+        dsx_band_gain_f80(mem, c);
+        dsx_input_decode(mem, c);
+        DSEE_PROF_END(DSEE_PROF_F80_GAIN_DEC, tp_gd);
+    }
     for (k = 0; k < nslots; k++) {
         int base = c + F80_SLOT_STAGE2 + k * DSX_SLOT;
         int src = (int)dsx_ru32(mem, base);
@@ -64,29 +79,33 @@ void dsee_f80_pipeline(uint8_t *mem, float *pcm,
             float *y = dsx_pf(mem, src + 4 * off_low);
             int n = (int)dsx_ru32(mem, hdr + 4);
             int n2 = (int)dsx_ru32(mem, hdr + 20);
+            DSEE_PROF_START(tp_uh);
             dsee_upsample(dsx_pf(mem, (int)dsx_ru32(mem, hdr)), n, s,
                           dsx_pf(mem, base + 40), y, 1, 0);
             dsee_upsample(dsx_pf(mem, (int)dsx_ru32(mem, hdr + 16)), n2, s,
                           dsx_pf(mem, base + 280), y, 1, 0);
+            DSEE_PROF_END(DSEE_PROF_F80_UP_HIGH, tp_uh);
         }
-        for (i = 0; i < n_out_ch; i++)
-            pcm[i * stride + k] = dsx_rf32(mem, src + 4 * i);
-        if (gate != 2 && gate != 4)
-            continue;
         {
-            int p1 = (int)dsx_ru32(mem, base + 4);
-            int hs = src + (up << 9);
-            int ncopy =
-                (dsx_ru32(mem, c + F80_OFF_SKIP_UP1) &&
-                 dsx_ru32(mem, c + F80_OFF_HIST_FLAG))
-                    ? off_up + 256
-                    : off_up;
-            dsx_copy_f(dsx_pf(mem, p1), dsx_pf(mem, p1 + 512), 2 * n8);
-            dsx_copy_f(dsx_pf(mem, p1 + 8 * n8 + 512),
-                       dsx_pf(mem, p1 + 8 * n8 + 1024), 20);
-            dsx_copy_f(dsx_pf(mem, base + 40), dsx_pf(mem, base + 168),
-                       2 * n12);
-            dsx_copy_f(dsx_pf(mem, src), dsx_pf(mem, hs), ncopy);
+            DSEE_PROF_START(tp_m2);
+            for (i = 0; i < n_out_ch; i++)
+                pcm[i * stride + k] = dsx_rf32(mem, src + 4 * i);
+            if (gate == 2 || gate == 4) {
+                int p1 = (int)dsx_ru32(mem, base + 4);
+                int hs = src + (up << 9);
+                int ncopy =
+                    (dsx_ru32(mem, c + F80_OFF_SKIP_UP1) &&
+                     dsx_ru32(mem, c + F80_OFF_HIST_FLAG))
+                        ? off_up + 256
+                        : off_up;
+                dsx_copy_f(dsx_pf(mem, p1), dsx_pf(mem, p1 + 512), 2 * n8);
+                dsx_copy_f(dsx_pf(mem, p1 + 8 * n8 + 512),
+                           dsx_pf(mem, p1 + 8 * n8 + 1024), 20);
+                dsx_copy_f(dsx_pf(mem, base + 40), dsx_pf(mem, base + 168),
+                           2 * n12);
+                dsx_copy_f(dsx_pf(mem, src), dsx_pf(mem, hs), ncopy);
+            }
+            DSEE_PROF_END(DSEE_PROF_F80_MISC, tp_m2);
         }
     }
 }

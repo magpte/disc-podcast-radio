@@ -1,8 +1,13 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "dsee_prof.h"
 #include "dsx.h"
 #include "mem_io.h"
+
+#ifdef DSEE_PROFILE_STAGES
+dsee_prof_t g_dsee_prof;
+#endif
 
 #define DSEE_MAX_HOP_SAMPLES 1024
 
@@ -124,22 +129,35 @@ int dsee_process_i32_s32(uint8_t *mem, float *ring0, float *ring1,
     for (h = 0; h < hops; h++) {
         const int32_t *hop_pcm = pcm + (size_t)h * (size_t)n_in;
         int32_t *hop_out = out_s32 + (size_t)h * (size_t)n_out;
-        if (g_heq_enabled) {
-            dsee_heq(ring0, ring1, hist0, hist1, lag, hidx, delay, gain,
-                     hop_pcm, heq, n_in / 2);
-        } else {
-            memcpy(heq, hop_pcm, (size_t)n_in * sizeof(int32_t));
+        DSEE_PROF_HOP();
+        {
+            DSEE_PROF_START(tp_heq);
+            if (g_heq_enabled) {
+                dsee_heq(ring0, ring1, hist0, hist1, lag, hidx, delay, gain,
+                         hop_pcm, heq, n_in / 2);
+            } else {
+                memcpy(heq, hop_pcm, (size_t)n_in * sizeof(int32_t));
+            }
+            DSEE_PROF_END(DSEE_PROF_HEQ, tp_heq);
         }
 
-        heq_i32_to_f32(heq, frame, n_in, n_out);
+        {
+            DSEE_PROF_START(tp_cvt_in);
+            heq_i32_to_f32(heq, frame, n_in, n_out);
+            DSEE_PROF_END(DSEE_PROF_CVT, tp_cvt_in);
+        }
 
         if (f76_on)
             dsee_f76_frame(mem, frame, n_in_ch, n_in_ch, 0);
         if (f80_on)
             dsee_f80_pipeline(mem, frame, n_in_ch, n_out_ch);
 
-        for (i = 0; i < n_out; i++)
-            hop_out[i] = dsee_f32_to_q31(frame[i]);
+        {
+            DSEE_PROF_START(tp_cvt_out);
+            for (i = 0; i < n_out; i++)
+                hop_out[i] = dsee_f32_to_q31(frame[i]);
+            DSEE_PROF_END(DSEE_PROF_CVT, tp_cvt_out);
+        }
     }
     return 0;
 }
