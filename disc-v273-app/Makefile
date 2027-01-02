@@ -25,7 +25,7 @@ DSEE_INC := -Idsee/kern/include -Idsee/kern/common -Idsee/kern/common/ext80 \
             -Idsee/kern/dsx/upsample -Idsee/config/include -Idsee/config/probe
 DSEE_SRCS := $(shell find dsee/kern dsee/config -name '*.c' | sort)
 DSEE_OBJS := $(patsubst dsee/%.c,build/dsee/%.o,$(DSEE_SRCS))
-DSEE_CFLAGS := -O2 -std=gnu11 -fno-strict-aliasing -ffp-contract=off -w -fno-stack-protector -U_FORTIFY_SOURCE
+DSEE_CFLAGS := -O2 -flto -fno-math-errno -std=gnu11 -fno-strict-aliasing -ffp-contract=off -w -fno-stack-protector -U_FORTIFY_SOURCE
 
 CPPFLAGS += $(DSEE_INC)
 CPPFLAGS += -I$(LVGL)/include -I$(LVGL)/include/lvgl/src
@@ -39,7 +39,7 @@ CFLAGS += -O2 -Wall -Wextra -fno-stack-protector -U_FORTIFY_SOURCE -pthread -MMD
 LDLIBS += -pthread -lm -ldl
 
 DYNAMIC_LINKER ?= /lib/ld-linux-mipsn8.so.1
-LDFLAGS += -no-pie -Wl,--dynamic-linker=$(DYNAMIC_LINKER)
+LDFLAGS += -flto -O2 -ffp-contract=off -fno-math-errno -no-pie -Wl,--dynamic-linker=$(DYNAMIC_LINKER)
 
 TARGET := build/podcast_radio
 PACKAGE_DIR := build/tfcard/apps/podcast_radio

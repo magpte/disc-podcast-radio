@@ -64,11 +64,11 @@ void dsee_f80_pipeline(uint8_t *mem, float *pcm,
             DSEE_PROF_END(DSEE_PROF_F80_BIQUAD_FIR, tp_bf);
         }
     }
+    dsx_band_gain_f80(mem, c);
     {
-        DSEE_PROF_START(tp_gd);
-        dsx_band_gain_f80(mem, c);
+        DSEE_PROF_START(tp_id);
         dsx_input_decode(mem, c);
-        DSEE_PROF_END(DSEE_PROF_F80_GAIN_DEC, tp_gd);
+        DSEE_PROF_END(DSEE_PROF_F80_INPUT_DEC, tp_id);
     }
     for (k = 0; k < nslots; k++) {
         int base = c + F80_SLOT_STAGE2 + k * DSX_SLOT;

@@ -160,7 +160,7 @@ echo "DT_NEEDED Gate PASS!"
 
 echo "==> Smoke-running MSA kernels standalone (-mnan=2008) under qemu-mipsel-static -cpu P5600"
 P5600_BIN="$WORK_DIR/msa_p5600_selftest"
-mipsel-linux-gnu-gcc -EL -march=mips32r5 -mmsa -mhard-float -mfp64 -mnan=2008 -O2 -fno-tree-vectorize \
+mipsel-linux-gnu-gcc -EL -march=mips32r5 -mmsa -mhard-float -mfp64 -mnan=2008 -O2 -fno-tree-vectorize -ffp-contract=off \
     -mno-abicalls -fno-pic -no-pie -nostdlib -fno-builtin -Wl,-e,_start \
     -DMSA_P5600_SELFTEST -Wall -Wextra -Werror \
     -I"$WORK_DIR/dsee_bench" -I"$WORK_DIR/dsee/kern/common" \

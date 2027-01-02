@@ -43,11 +43,11 @@ CPPFLAGS += -D_GNU_SOURCE -DLV_CONF_INCLUDE_SIMPLE -DLV_LVGL_H_INCLUDE_SIMPLE
 CPPFLAGS += -DMAKE_SCREEN_RESOLUTION=2 -DMAKE_FBIO_WAITFORVSYNC -DLV_MAKE_BY_MIPS
 
 CFLAGS := -O2 -DDSEE_PROFILE_STAGES -Wall -Wextra -Werror -fno-stack-protector -U_FORTIFY_SOURCE -pthread -MMD -MP
-DSEE_CFLAGS := -O2 -DDSEE_PROFILE_STAGES -std=gnu11 -fno-strict-aliasing -ffp-contract=off -w -fno-stack-protector -U_FORTIFY_SOURCE
+DSEE_CFLAGS := -O2 -flto -fno-math-errno -DDSEE_PROFILE_STAGES -std=gnu11 -fno-strict-aliasing -ffp-contract=off -w -fno-stack-protector -U_FORTIFY_SOURCE
 LDLIBS += -pthread -lm -ldl
 
 DYNAMIC_LINKER ?= /lib/ld-linux-mipsn8.so.1
-LDFLAGS += -no-pie -Wl,--dynamic-linker=$(DYNAMIC_LINKER)
+LDFLAGS += -flto -O2 -ffp-contract=off -fno-math-errno -no-pie -Wl,--dynamic-linker=$(DYNAMIC_LINKER)
 
 TARGET := build/dsee_bench
 MIPS_CLI_TARGET := build/dsee_bench_mips_cli
@@ -68,7 +68,7 @@ HOST_COMMON := -D_GNU_SOURCE -DDSEE_BENCH_HOST -DDSEE_PROFILE_STAGES $(DSEE_INC)
 all: $(TARGET)
 
 mips-cli: $(DSEE_OBJS) build/msa_probe.o build/madd4_probe.o dsee_bench.c | build
-	$(CC) -D_GNU_SOURCE -DDSEE_BENCH_HOST -DDSEE_PROFILE_STAGES $(DSEE_INC) -O2 -Wall -Wextra -Werror -fno-stack-protector -U_FORTIFY_SOURCE -c dsee_bench.c -o build/mips_cli_dsee_bench.o
+	$(CC) -D_GNU_SOURCE -DDSEE_BENCH_HOST -DDSEE_PROFILE_STAGES $(DSEE_INC) -O2 -fno-lto -ffp-contract=off -Wall -Wextra -Werror -fno-stack-protector -U_FORTIFY_SOURCE -c dsee_bench.c -o build/mips_cli_dsee_bench.o
 	$(CC) $(LDFLAGS) build/mips_cli_dsee_bench.o build/msa_probe.o build/madd4_probe.o $(DSEE_OBJS) -lm -o $(MIPS_CLI_TARGET)
 
 package: $(TARGET) app.json icon.png
@@ -82,13 +82,13 @@ $(TARGET): $(OBJECTS) $(LIBS) Makefile
 	$(CC) $(LDFLAGS) -Wl,-rpath,'$$ORIGIN' $(OBJECTS) $(LIBS) $(LDLIBS) -o $@
 
 build/dsee_bench.o: dsee_bench.c msa_probe.h madd4_probe.h $(DSEE_DIR)/kern/common/dsee_prof.h | build
-	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) -fno-lto -ffp-contract=off -c $< -o $@
 
 build/msa_probe.o: msa_probe.c msa_probe.h | build
-	$(CC) $(DSEE_INC) -D_GNU_SOURCE -O2 -march=mips32r5 -mmsa -fno-tree-vectorize -Wall -Wextra -Werror -fno-stack-protector -U_FORTIFY_SOURCE -c $< -o $@
+	$(CC) $(DSEE_INC) -D_GNU_SOURCE -O2 -march=mips32r5 -mmsa -fno-tree-vectorize -fno-lto -ffp-contract=off -Wall -Wextra -Werror -fno-stack-protector -U_FORTIFY_SOURCE -c $< -o $@
 
 build/madd4_probe.o: madd4_probe.c madd4_probe.h | build
-	$(CC) $(DSEE_INC) -D_GNU_SOURCE -O2 -march=mips32r2 -mmadd4 -fno-strict-aliasing -Wall -Wextra -Werror -fno-stack-protector -U_FORTIFY_SOURCE -c $< -o $@
+	$(CC) $(DSEE_INC) -D_GNU_SOURCE -O2 -march=mips32r2 -mmadd4 -fno-strict-aliasing -fno-lto -Wall -Wextra -Werror -fno-stack-protector -U_FORTIFY_SOURCE -c $< -o $@
 
 build/dsee/%.o: $(DSEE_DIR)/%.c $(DSEE_DIR)/kern/common/dsee_prof.h
 	@mkdir -p $(dir $@)
