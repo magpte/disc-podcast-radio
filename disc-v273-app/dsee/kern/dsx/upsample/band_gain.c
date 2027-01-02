@@ -83,12 +83,48 @@ void dsx_band_gain_f80(uint8_t *mem, int c)
         float *out1 = dsx_pf(mem, (int)dsx_ru32(mem, c + 18968));
         double cv0[25], cv1[25];
         int n_out = result - 24;
-        int oi, j;
+        int oi = 0, j;
+
         for (j = 0; j < 25; j++) {
             cv0[j] = (double)mid[j];
             cv1[j] = (double)mid[25 + j];
         }
-        for (oi = 0; oi < n_out; oi++) {
+        for (; oi + 4 <= n_out; oi += 4) {
+            int cen = oi + 24;
+            double w0 = (double)win[cen + 0];
+            double w1 = (double)win[cen + 1];
+            double w2 = (double)win[cen + 2];
+            double w3 = (double)win[cen + 3];
+            float a0_0 = (float)(w0 * cv0[0]), a1_0 = (float)(w0 * cv1[0]);
+            float a0_1 = (float)(w1 * cv0[0]), a1_1 = (float)(w1 * cv1[0]);
+            float a0_2 = (float)(w2 * cv0[0]), a1_2 = (float)(w2 * cv1[0]);
+            float a0_3 = (float)(w3 * cv0[0]), a1_3 = (float)(w3 * cv1[0]);
+            for (j = 1; j < 25; j++) {
+                double m0 = cv0[j];
+                double m1 = cv1[j];
+                double dt0 = (double)(win[cen + 0 - j] + win[cen + 0 + j]);
+                double dt1 = (double)(win[cen + 1 - j] + win[cen + 1 + j]);
+                double dt2 = (double)(win[cen + 2 - j] + win[cen + 2 + j]);
+                double dt3 = (double)(win[cen + 3 - j] + win[cen + 3 + j]);
+                a0_0 = (float)(dt0 * m0 + (double)a0_0);
+                a1_0 = (float)(dt0 * m1 + (double)a1_0);
+                a0_1 = (float)(dt1 * m0 + (double)a0_1);
+                a1_1 = (float)(dt1 * m1 + (double)a1_1);
+                a0_2 = (float)(dt2 * m0 + (double)a0_2);
+                a1_2 = (float)(dt2 * m1 + (double)a1_2);
+                a0_3 = (float)(dt3 * m0 + (double)a0_3);
+                a1_3 = (float)(dt3 * m1 + (double)a1_3);
+            }
+            out0[oi + 0] = a0_0;
+            out1[oi + 0] = a1_0;
+            out0[oi + 1] = a0_1;
+            out1[oi + 1] = a1_1;
+            out0[oi + 2] = a0_2;
+            out1[oi + 2] = a1_2;
+            out0[oi + 3] = a0_3;
+            out1[oi + 3] = a1_3;
+        }
+        for (; oi < n_out; oi++) {
             int cen = oi + 24;
             double w0 = (double)win[cen];
             float acc0 = (float)(w0 * cv0[0]);

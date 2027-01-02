@@ -322,6 +322,73 @@ static __attribute__((noinline)) void msa_mac8_f64_endrnd_bench(const double *co
     __builtin_msa_st_w((v4i32)f23, out, 16);
 }
 
+/* 0-ULP v2f64 using fmul.d + fadd.d (avoids slow XBurst2 fmadd.d). */
+static __attribute__((noinline)) void msa_mac8_f64_muladd_bench(const double *coefs8_d,
+                                                                const double *sig_d,
+                                                                int iters, float out[8])
+{
+    v2f64 a0 = {0.0, 0.0};
+    v2f64 a1 = {0.0, 0.0};
+    v2f64 a2 = {0.0, 0.0};
+    v2f64 a3 = {0.0, 0.0};
+    v2f64 half = {0.5, 0.5};
+    for (int it = 0; it < iters; ++it) {
+        for (int k = 0; k < 20; ++k) {
+            const double *cp = coefs8_d + k * 8;
+            double sd_s = sig_d[k];
+            v2f64 sd = {sd_s, sd_s};
+            a0 = __builtin_msa_fadd_d(__builtin_msa_fmul_d((v2f64)__builtin_msa_ld_d(cp, 0), sd), a0);
+            a1 = __builtin_msa_fadd_d(__builtin_msa_fmul_d((v2f64)__builtin_msa_ld_d(cp, 16), sd), a1);
+            a2 = __builtin_msa_fadd_d(__builtin_msa_fmul_d((v2f64)__builtin_msa_ld_d(cp, 32), sd), a2);
+            a3 = __builtin_msa_fadd_d(__builtin_msa_fmul_d((v2f64)__builtin_msa_ld_d(cp, 48), sd), a3);
+            v4f32 r01 = __builtin_msa_fexdo_w(a0, a1);
+            v4f32 r23 = __builtin_msa_fexdo_w(a2, a3);
+            a0 = __builtin_msa_fexupr_d(r01);
+            a1 = __builtin_msa_fexupl_d(r01);
+            a2 = __builtin_msa_fexupr_d(r23);
+            a3 = __builtin_msa_fexupl_d(r23);
+        }
+        a0 = __builtin_msa_fmul_d(a0, half);
+        a1 = __builtin_msa_fmul_d(a1, half);
+        a2 = __builtin_msa_fmul_d(a2, half);
+        a3 = __builtin_msa_fmul_d(a3, half);
+    }
+    v4f32 f01 = __builtin_msa_fexdo_w(a0, a1);
+    v4f32 f23 = __builtin_msa_fexdo_w(a2, a3);
+    __builtin_msa_st_w((v4i32)f01, out, 0);
+    __builtin_msa_st_w((v4i32)f23, out, 16);
+}
+
+static __attribute__((noinline)) void msa_mac8_f64_ma_endrnd_bench(const double *coefs8_d,
+                                                                   const double *sig_d,
+                                                                   int iters, float out[8])
+{
+    v2f64 a0 = {0.0, 0.0};
+    v2f64 a1 = {0.0, 0.0};
+    v2f64 a2 = {0.0, 0.0};
+    v2f64 a3 = {0.0, 0.0};
+    v2f64 half = {0.5, 0.5};
+    for (int it = 0; it < iters; ++it) {
+        for (int k = 0; k < 20; ++k) {
+            const double *cp = coefs8_d + k * 8;
+            double sd_s = sig_d[k];
+            v2f64 sd = {sd_s, sd_s};
+            a0 = __builtin_msa_fadd_d(__builtin_msa_fmul_d((v2f64)__builtin_msa_ld_d(cp, 0), sd), a0);
+            a1 = __builtin_msa_fadd_d(__builtin_msa_fmul_d((v2f64)__builtin_msa_ld_d(cp, 16), sd), a1);
+            a2 = __builtin_msa_fadd_d(__builtin_msa_fmul_d((v2f64)__builtin_msa_ld_d(cp, 32), sd), a2);
+            a3 = __builtin_msa_fadd_d(__builtin_msa_fmul_d((v2f64)__builtin_msa_ld_d(cp, 48), sd), a3);
+        }
+        a0 = __builtin_msa_fmul_d(a0, half);
+        a1 = __builtin_msa_fmul_d(a1, half);
+        a2 = __builtin_msa_fmul_d(a2, half);
+        a3 = __builtin_msa_fmul_d(a3, half);
+    }
+    v4f32 f01 = __builtin_msa_fexdo_w(a0, a1);
+    v4f32 f23 = __builtin_msa_fexdo_w(a2, a3);
+    __builtin_msa_st_w((v4i32)f01, out, 0);
+    __builtin_msa_st_w((v4i32)f23, out, 16);
+}
+
 static __attribute__((noinline)) void msa_biquad_stereo_v2f64(double *buf_lr, int n,
                                                               double ec0, double ec1,
                                                               double ec2, double ec3,
@@ -400,6 +467,7 @@ static float st_coefs[80] __attribute__((aligned(16)));
 static float st_coefs8[160] __attribute__((aligned(16)));
 static double st_coefs8_d[160] __attribute__((aligned(16)));
 static float st_sig[20] __attribute__((aligned(16)));
+static double st_sig_d[20] __attribute__((aligned(16)));
 static float st_bq_l[BQ_LEN] __attribute__((aligned(16)));
 static float st_bq_r[BQ_LEN] __attribute__((aligned(16)));
 static double st_bq_lr[BQ_LEN * 2U] __attribute__((aligned(16)));
@@ -489,6 +557,7 @@ int main(void)
     for (int i = 0; i < 20; ++i) {
         rng = rng * 1664525u + 1013904223u;
         st_sig[i] = ((float)(int32_t)rng) * (0.75f / 2147483648.0f);
+        st_sig_d[i] = (double)st_sig[i];
     }
     float s_out[4] __attribute__((aligned(16))) = {0};
     float m32_out[4] __attribute__((aligned(16))) = {0};
@@ -507,16 +576,22 @@ int main(void)
     float s8_out[8] __attribute__((aligned(16)));
     float m8_f32[8] __attribute__((aligned(16)));
     float m8_f64[8] __attribute__((aligned(16)));
+    float m8_f64_ma[8] __attribute__((aligned(16)));
     float m8_end[8] __attribute__((aligned(16)));
+    float m8_ma_end[8] __attribute__((aligned(16)));
     st_scalar_mac8_ref(st_coefs8, st_sig, 200, s8_out);
     msa_mac8_f32_bench(st_coefs8, st_sig, 200, m8_f32);
     msa_mac8_f64_bench(st_coefs8_d, st_sig, 200, m8_f64);
+    msa_mac8_f64_muladd_bench(st_coefs8_d, st_sig_d, 200, m8_f64_ma);
     msa_mac8_f64_endrnd_bench(st_coefs8_d, st_sig, 200, m8_end);
+    msa_mac8_f64_ma_endrnd_bench(st_coefs8_d, st_sig_d, 200, m8_ma_end);
     for (int i = 0; i < 8; ++i) {
-        if (m8_f32[i] != m8_f32[i] || m8_end[i] != m8_end[i])
+        if (m8_f32[i] != m8_f32[i] || m8_end[i] != m8_end[i] || m8_ma_end[i] != m8_ma_end[i])
             return 21;
         if (msa_float_bits_eq_or_ulp(m8_f64[i], s8_out[i]) != 0)
             return 22;
+        if (msa_float_bits_eq_or_ulp(m8_f64_ma[i], s8_out[i]) != 0)
+            return 23;
     }
 
     const double ec0 = (double)(-1.73472576f);
@@ -612,7 +687,8 @@ static void on_sigill(int sig)
 
 static __attribute__((noinline)) void msa_run_inner(
     msa_probe_result_t *out,
-    const float *coefs, const float *coefs8, const double *coefs8_d, const float *sig,
+    const float *coefs, const float *coefs8, const double *coefs8_d,
+    const float *sig, const double *sig_d,
     const float *bq_init_l, const float *bq_init_r,
     float *bq_l, float *bq_r, double *bq_lr,
     const uint8_t *fb_src, uint8_t *fb_ref, uint8_t *fb_msa,
@@ -679,12 +755,32 @@ static __attribute__((noinline)) void msa_run_inner(
     out->mac8_f64_max_ulp = max_m8_f64;
     out->mac8_f64_ok = (max_m8_f64 == 0);
 
+    float m8_f64_ma[8] __attribute__((aligned(16))) = {0};
+    t0 = probe_now_ms();
+    msa_mac8_f64_muladd_bench(coefs8_d, sig_d, mac8_iters, m8_f64_ma);
+    out->msa_f64_ma_mac8_ms = probe_now_ms() - t0;
+    int max_m8_f64_ma = 0;
+    for (int i = 0; i < 8; ++i) {
+        int u = msa_float_bits_eq_or_ulp(m8_f64_ma[i], s8_out[i]);
+        if (u > max_m8_f64_ma) max_m8_f64_ma = u;
+        g_sink_f32 += m8_f64_ma[i];
+    }
+    out->mac8_f64_ma_max_ulp = max_m8_f64_ma;
+    out->mac8_f64_ma_ok = (max_m8_f64_ma == 0);
+
     float m8_end[8] __attribute__((aligned(16))) = {0};
     t0 = probe_now_ms();
     msa_mac8_f64_endrnd_bench(coefs8_d, sig, mac8_iters, m8_end);
     out->msa_f64_endrnd_mac8_ms = probe_now_ms() - t0;
     for (int i = 0; i < 8; ++i)
         g_sink_f32 += m8_end[i];
+
+    float m8_ma_end[8] __attribute__((aligned(16))) = {0};
+    t0 = probe_now_ms();
+    msa_mac8_f64_ma_endrnd_bench(coefs8_d, sig_d, mac8_iters, m8_ma_end);
+    out->msa_f64_ma_endrnd_mac8_ms = probe_now_ms() - t0;
+    for (int i = 0; i < 8; ++i)
+        g_sink_f32 += m8_ma_end[i];
 
     /* Stereo v2f64 biquad check (must be 0-ULP vs scalar on normal + subnormal input). */
     float sl1 = 0.0f, sl2 = 0.0f, sr1 = 0.0f, sr2 = 0.0f;
@@ -765,7 +861,8 @@ static __attribute__((noinline)) void msa_run_inner(
 
 static __attribute__((noinline)) void msa_run_guarded(
     msa_probe_result_t *out,
-    const float *coefs, const float *coefs8, const double *coefs8_d, const float *sig,
+    const float *coefs, const float *coefs8, const double *coefs8_d,
+    const float *sig, const double *sig_d,
     const float *bq_init_l, const float *bq_init_r,
     float *bq_l, float *bq_r, double *bq_lr,
     const uint8_t *fb_src, uint8_t *fb_ref, uint8_t *fb_msa,
@@ -781,7 +878,7 @@ static __attribute__((noinline)) void msa_run_guarded(
     int sa_ok = (sigaction(SIGILL, &sa_new, &sa_old) == 0);
 
     if (sigsetjmp(g_ill_jmp, 1) == 0) {
-        msa_run_inner(out, coefs, coefs8, coefs8_d, sig, bq_init_l, bq_init_r,
+        msa_run_inner(out, coefs, coefs8, coefs8_d, sig, sig_d, bq_init_l, bq_init_r,
                       bq_l, bq_r, bq_lr, fb_src, fb_ref, fb_msa,
                       s_out, s8_out, s8_f32_out, mac_iters, mac8_iters,
                       bq_hops, fb_iters, ec0, ec1, ec2, ec3);
@@ -868,6 +965,7 @@ void msa_probe_run(bool quick, msa_probe_result_t *out)
     float *coefs8 = alloc_aligned64(20U * 8U * sizeof(float));
     double *coefs8_d = alloc_aligned64(20U * 8U * sizeof(double));
     float *sig = alloc_aligned64(20U * sizeof(float));
+    double *sig_d = alloc_aligned64(20U * sizeof(double));
     float *bq_init_l = alloc_aligned64(BQ_LEN * sizeof(float));
     float *bq_init_r = alloc_aligned64(BQ_LEN * sizeof(float));
     float *bq_l = alloc_aligned64(BQ_LEN * sizeof(float));
@@ -876,9 +974,9 @@ void msa_probe_run(bool quick, msa_probe_result_t *out)
     uint8_t *fb_src = alloc_aligned64(FB_BYTES);
     uint8_t *fb_ref = alloc_aligned64(FB_BYTES);
     uint8_t *fb_msa = alloc_aligned64(FB_BYTES);
-    if (!coefs || !coefs8 || !coefs8_d || !sig || !bq_init_l || !bq_init_r ||
+    if (!coefs || !coefs8 || !coefs8_d || !sig || !sig_d || !bq_init_l || !bq_init_r ||
         !bq_l || !bq_r || !bq_lr || !fb_src || !fb_ref || !fb_msa) {
-        free(coefs); free(coefs8); free(coefs8_d); free(sig);
+        free(coefs); free(coefs8); free(coefs8_d); free(sig); free(sig_d);
         free(bq_init_l); free(bq_init_r); free(bq_l); free(bq_r);
         free(bq_lr); free(fb_src); free(fb_ref); free(fb_msa);
         return;
@@ -897,6 +995,7 @@ void msa_probe_run(bool quick, msa_probe_result_t *out)
     for (int i = 0; i < 20; ++i) {
         rng = rng * 1664525u + 1013904223u;
         sig[i] = ((float)(int32_t)rng) * (0.75f / 2147483648.0f);
+        sig_d[i] = (double)sig[i];
     }
     for (unsigned int i = 0; i < BQ_LEN; ++i) {
         rng = rng * 1664525u + 1013904223u;
@@ -936,6 +1035,13 @@ void msa_probe_run(bool quick, msa_probe_result_t *out)
     for (int i = 0; i < 8; ++i)
         g_sink_f32 += s8_out[i];
 
+    float s8_pre_out[8] __attribute__((aligned(16))) = {0};
+    t0 = probe_now_ms();
+    msa_scalar_mac8_pre_ref(coefs8_d, sig_d, mac8_iters, s8_pre_out);
+    out->scalar_pre_mac8_ms = probe_now_ms() - t0;
+    for (int i = 0; i < 8; ++i)
+        g_sink_f32 += s8_pre_out[i];
+
     float s8_f32_out[8] __attribute__((aligned(16))) = {0};
     t0 = probe_now_ms();
     msa_scalar_f32_mac8_ref(coefs8, sig, mac8_iters, s8_f32_out);
@@ -968,7 +1074,7 @@ void msa_probe_run(bool quick, msa_probe_result_t *out)
 
 #if defined(__mips_msa)
     out->compiled_with_msa = true;
-    msa_run_guarded(out, coefs, coefs8, coefs8_d, sig, bq_init_l, bq_init_r,
+    msa_run_guarded(out, coefs, coefs8, coefs8_d, sig, sig_d, bq_init_l, bq_init_r,
                     bq_l, bq_r, bq_lr, fb_src, fb_ref, fb_msa,
                     s_out, s8_out, s8_f32_out, mac_iters, mac8_iters,
                     bq_hops, fb_iters, ec0, ec1, ec2, ec3);
@@ -981,6 +1087,7 @@ void msa_probe_run(bool quick, msa_probe_result_t *out)
     free(coefs8);
     free(coefs8_d);
     free(sig);
+    free(sig_d);
     free(bq_init_l);
     free(bq_init_r);
     free(bq_l);

@@ -24,7 +24,8 @@ DSEE_INC := -Idsee/kern/include -Idsee/kern/common -Idsee/kern/common/ext80 \
             -Idsee/kern/open/codebook -Idsee/kern/dsx -Idsee/kern/dsx/band \
             -Idsee/kern/dsx/upsample -Idsee/config/include -Idsee/config/probe
 DSEE_SRCS := $(shell find dsee/kern dsee/config -name '*.c' | sort)
-DSEE_OBJS := $(patsubst dsee/%.c,build/dsee/%.o,$(DSEE_SRCS))
+DSEE_LTO_SRCS := $(filter-out dsee/kern/common/dsee_msa.c,$(DSEE_SRCS))
+DSEE_OBJS := $(patsubst dsee/%.c,build/dsee/%.o,$(DSEE_LTO_SRCS)) build/dsee/kern/common/dsee_msa.o
 DSEE_CFLAGS := -O2 -flto -fno-math-errno -std=gnu11 -fno-strict-aliasing -ffp-contract=off -w -fno-stack-protector -U_FORTIFY_SOURCE
 
 CPPFLAGS += $(DSEE_INC)
@@ -50,7 +51,7 @@ OBJECTS := build/main.o build/app.o build/audio_out.o build/stream_io.o build/ff
            build/pinyin_ime.o build/pod_discover.o build/discover_ui.o \
            build/player.o build/backend.o \
            build/wireless.o build/ui.o build/key_input.o \
-           build/screen_control.o build/status_bar.o build/fbdev.o build/evdev.o
+           build/screen_control.o build/status_bar.o build/fbdev_disc.o build/fbdev_msa.o build/evdev.o
 
 DISC_HW_LIB := $(DISC_HW)/lib/libdisc_hw.so.1
 TINYALSA_LIB := $(TINYALSA)/lib/libtinyalsa.so
@@ -79,12 +80,19 @@ $(TARGET): $(OBJECTS) $(LIBS) Makefile
 build/%.o: %.c | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
 
+build/dsee/kern/common/dsee_msa.o: dsee/kern/common/dsee_msa.c dsee/kern/common/dsee_msa.h
+	@mkdir -p $(dir $@)
+	$(CC) $(DSEE_INC) -D_GNU_SOURCE -O2 -march=mips32r5 -mmsa -fno-tree-vectorize -fno-lto -fno-math-errno -std=gnu11 -fno-strict-aliasing -ffp-contract=off -Wall -Wextra -Werror -fno-stack-protector -U_FORTIFY_SOURCE -c $< -o $@
+
 build/dsee/%.o: dsee/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(DSEE_INC) -D_GNU_SOURCE $(DSEE_CFLAGS) -c $< -o $@
 
-build/fbdev.o: $(LV_DRIVERS)/display/fbdev.c | build
-	$(CC) $(CPPFLAGS) $(filter-out -Wextra,$(CFLAGS)) -c $< -o $@
+build/fbdev_disc.o: fbdev_disc.c fbdev_msa.h | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -fno-lto -c $< -o $@
+
+build/fbdev_msa.o: fbdev_msa.c fbdev_msa.h | build
+	$(CC) -D_GNU_SOURCE -O2 -march=mips32r5 -mmsa -fno-tree-vectorize -fno-lto -Wall -Wextra -Werror -fno-stack-protector -U_FORTIFY_SOURCE -c $< -o $@
 
 build/evdev.o: $(LV_DRIVERS)/indev/evdev.c | build
 	$(CC) $(CPPFLAGS) $(filter-out -Wextra,$(CFLAGS)) -c $< -o $@

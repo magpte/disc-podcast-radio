@@ -69,6 +69,9 @@ void dsx_clear_f(float *p, int n);
 void dsx_copy_f(float *dst, const float *src, int n);
 void dsx_biquad_cascade(uint8_t *mem, uint32_t block, float *src, float *dst,
                         float *state);
+void dsx_biquad_cascade_stereo(uint8_t *mem, uint32_t block,
+                               float *src0, float *dst0, float *state0,
+                               float *src1, float *dst1, float *state1);
 void dsx_energy_tap22(uint8_t *mem, uint32_t coef, uint32_t buf, uint32_t out,
                       int nout);
 /*

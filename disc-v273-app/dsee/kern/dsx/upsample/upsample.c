@@ -1,5 +1,6 @@
 #include "upsample.h"
 #include "band_frame.h"
+#include "dsee_msa.h"
 #include "dsee_prof.h"
 #include "dsx.h"
 #include "mem_io.h"
@@ -22,6 +23,8 @@ void dsee_f80_pipeline(uint8_t *mem, float *pcm,
     int off_up = (int)dsx_ru32(mem, c + F80_OFF_OFF_UP);
     int off_low = (int)dsx_ru32(mem, c + F80_OFF_OFF_LOW);
     int gate = (int)dsx_ru32(mem, DSX_OFF_GATE);
+    int bq_n = (int)dsx_ru32(mem, c + F80_OFF_BQ_NSEC) << 7;
+    int use_stereo_bq = (nslots == 2 && bq_n > 0 && bq_n <= 256 && dsee_msa_available());
     int stride = nslots;
     int k, i;
 
@@ -47,12 +50,11 @@ void dsee_f80_pipeline(uint8_t *mem, float *pcm,
                           0);
             DSEE_PROF_END(DSEE_PROF_F80_UP_LOW, tp_ul);
         }
-        {
+        if (!use_stereo_bq) {
             DSEE_PROF_START(tp_bf);
             dsee_biquad(dsx_pf(mem, (int)dsx_ru32(mem, c + F80_OFF_BQ_COEF)),
                         dsx_rf32(mem, c + F80_OFF_BQ_GAIN), dsx_pf(mem, buf + 592),
-                        dsx_pf(mem, buf), dsx_pf(mem, u + 8),
-                        (int)dsx_ru32(mem, c + F80_OFF_BQ_NSEC) << 7);
+                        dsx_pf(mem, buf), dsx_pf(mem, u + 8), bq_n);
             dsx_energy4(dsx_pf(mem, (int)dsx_ru32(mem, c + F80_OFF_ENERGY4_COEF)),
                         dsx_pf(mem, buf + 512), dsx_pf(mem, u + 16));
             dsx_energy16(dsx_pf(mem, buf + 592), dsx_pf(mem, u + 32));
@@ -63,6 +65,32 @@ void dsee_f80_pipeline(uint8_t *mem, float *pcm,
                        dsx_pf(mem, u + 4 * (2 * n12 + 9)));
             DSEE_PROF_END(DSEE_PROF_F80_BIQUAD_FIR, tp_bf);
         }
+    }
+    if (use_stereo_bq) {
+        int u0 = c + F80_SLOT_STAGE1;
+        int u1 = u0 + DSX_SLOT;
+        int buf0 = (int)dsx_ru32(mem, u0) + 8 * n8;
+        int buf1 = (int)dsx_ru32(mem, u1) + 8 * n8;
+        DSEE_PROF_START(tp_bf2);
+        dsee_biquad_cascade_stereo_msa(
+            dsx_pf(mem, (int)dsx_ru32(mem, c + F80_OFF_BQ_COEF)),
+            dsx_rf32(mem, c + F80_OFF_BQ_GAIN), bq_n, 1,
+            dsx_pf(mem, buf0), dsx_pf(mem, buf1),
+            dsx_pf(mem, buf0 + 592), dsx_pf(mem, buf1 + 592),
+            dsx_pf(mem, u0 + 8), dsx_pf(mem, u1 + 8));
+        for (k = 0; k < 2; k++) {
+            int u = c + F80_SLOT_STAGE1 + k * DSX_SLOT;
+            int buf = (int)dsx_ru32(mem, u) + 8 * n8;
+            dsx_energy4(dsx_pf(mem, (int)dsx_ru32(mem, c + F80_OFF_ENERGY4_COEF)),
+                        dsx_pf(mem, buf + 512), dsx_pf(mem, u + 16));
+            dsx_energy16(dsx_pf(mem, buf + 592), dsx_pf(mem, u + 32));
+            dsx_agc_f80(mem, c, dsx_pf(mem, u + 16),
+                        dsx_pf(mem, (int)dsx_ru32(mem, u + 4)));
+            dsee_fir21(dsx_pf(mem, (int)dsx_ru32(mem, u + 4)), 4,
+                       dsx_pf(mem, buf + 512),
+                       dsx_pf(mem, u + 4 * (2 * n12 + 9)));
+        }
+        DSEE_PROF_END(DSEE_PROF_F80_BIQUAD_FIR, tp_bf2);
     }
     dsx_band_gain_f80(mem, c);
     {

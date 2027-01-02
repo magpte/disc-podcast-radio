@@ -29,6 +29,7 @@
 #include "disc_hw.h"
 #include "evdev.h"
 #include "fbdev.h"
+#include "fbdev_msa.h"
 #include "lvgl/lvgl.h"
 
 #include <glob.h>
@@ -898,6 +899,31 @@ __attribute__((noinline)) void msa_scalar_mac8_ref(const float *coefs8, const fl
     out[4] = a4; out[5] = a5; out[6] = a6; out[7] = a7;
 }
 
+__attribute__((noinline)) void msa_scalar_mac8_pre_ref(const double *coefs8_d, const double *sig_d,
+                                                       int iters, float out[8])
+{
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+    for (int it = 0; it < iters; ++it) {
+        for (int k = 0; k < 20; ++k) {
+            double s = sig_d[k];
+            const double *c = coefs8_d + k * 8;
+            a0 = (float)(c[0] * s + (double)a0);
+            a1 = (float)(c[1] * s + (double)a1);
+            a2 = (float)(c[2] * s + (double)a2);
+            a3 = (float)(c[3] * s + (double)a3);
+            a4 = (float)(c[4] * s + (double)a4);
+            a5 = (float)(c[5] * s + (double)a5);
+            a6 = (float)(c[6] * s + (double)a6);
+            a7 = (float)(c[7] * s + (double)a7);
+        }
+        a0 *= 0.5f; a1 *= 0.5f; a2 *= 0.5f; a3 *= 0.5f;
+        a4 *= 0.5f; a5 *= 0.5f; a6 *= 0.5f; a7 *= 0.5f;
+    }
+    out[0] = a0; out[1] = a1; out[2] = a2; out[3] = a3;
+    out[4] = a4; out[5] = a5; out[6] = a6; out[7] = a7;
+}
+
 __attribute__((noinline)) void msa_scalar_f32_mac8_ref(const float *coefs8, const float *sig,
                                                        int iters, float out[8])
 {
@@ -1007,7 +1033,7 @@ static void format_suite_report(bench_suite_t *su, bool quick)
     su->report[0] = '\0';
 
     rep_append(su->report, cap, &pos,
-               "=== DSEE HX Stage 1 + 0.5 Bench (%s) ===\n"
+               "=== DSEE HX Stage 2A + 3 Bench (%s) ===\n"
                "CPU : %s (%d cores, BogoMIPS %.2f)\n"
                "ISA : ASEs=[%s] (cpuinfo_msa=%d)  AT_HWCAP=0x%lx (hwcap_msa_bit=%d)\n"
                "MEM : dsee_mem_size=%d (%s) | RSS=%lu KiB\n"
@@ -1030,8 +1056,7 @@ static void format_suite_report(bench_suite_t *su, bool quick)
                    su->bat_after.bat_temp_decic > -500 ? su->bat_after.bat_temp_decic * 0.1 : 0.0);
     }
 
-    rep_append(su->report, cap, &pos, "\n[DSP Speed]\n");
-
+    rep_append(su->report, cap, &pos, "\n[DSP Speed (0-LSB v2f64)]\n");
     for (int i = 0; i < su->bench_count; ++i) {
         const bench_result_t *r = &su->benches[i];
         if (!r->ok) {
@@ -1045,7 +1070,7 @@ static void format_suite_report(bench_suite_t *su, bool quick)
     }
 
     rep_append(su->report, cap, &pos,
-               "\n[Stage Profile] (timer_overhead=%lluns/call, separate pass)\n",
+               "\n[Stage Profile (0-LSB)] (timer_overhead=%lluns/call, separate pass)\n",
                (unsigned long long)su->timer_overhead_ns);
     for (int i = 0; i < su->profile_count; ++i) {
         const stage_prof_result_t *pr = &su->profiles[i];
@@ -1073,27 +1098,31 @@ static void format_suite_report(bench_suite_t *su, bool quick)
         rep_append(su->report, cap, &pos,
                    "  MSA Probe: SKIP (non-MSA build)\n"
                    "  mac4 (%d iters): fma_sc=%.2fms  f32_sc=%.2fms\n"
-                   "  mac8 (%d iters): fma_sc=%.2fms  f32_sc=%.2fms\n"
+                   "  mac8 (%d iters): fma_sc=%.2fms  sc_pre=%.2fms (%.2fx)  f32_sc=%.2fms\n"
                    "  scalar_bq=%.2fms (%d hops)\n"
                    "  fb_memcpy=%.2fms  fb_scalar_rot180=%.2fms (%d x 518400B)\n",
                    m->mac_iters, m->scalar_mac4_ms, m->scalar_f32_mac4_ms,
-                   m->mac8_iters, m->scalar_mac8_ms, m->scalar_f32_mac8_ms,
+                   m->mac8_iters, m->scalar_mac8_ms, m->scalar_pre_mac8_ms,
+                   m->scalar_pre_mac8_ms > 0.0 ? m->scalar_mac8_ms / m->scalar_pre_mac8_ms : 0.0,
+                   m->scalar_f32_mac8_ms,
                    m->scalar_bq_ms, m->bq_hops,
                    m->fb_memcpy_ms, m->fb_scalar_rot180_ms, m->fb_iters);
     } else if (m->sigill) {
         rep_append(su->report, cap, &pos, "  MSA Probe: SIGILL (CPU rejected MSA instruction)\n");
     } else {
         bool msa_pass = m->executed && m->int_ok && m->f32_ok && m->f64_ok &&
-                        m->bq_ok && m->fb_ok && m->mac8_f64_ok && m->mac8_f32_ok;
+                        m->bq_ok && m->fb_ok && m->mac8_f64_ok &&
+                        m->mac8_f64_ma_ok && m->mac8_f32_ok;
         const char *f32_mode = m->f32_is_fused ? "fused" :
                                m->f32_is_unfused ? "unfused" : "unknown";
         rep_append(su->report, cap, &pos,
-                   "  MSA Probe: %s (int=%d f32=%s(uulp=%d,fma_ulp=%d) f64=%d(ulp=%d) mac8_f64=%d(ulp=%d) mac8_f32=%d(uulp=%d,fma_ulp=%d) bq=%d(ulp=%d) fb=%d)\n",
+                   "  MSA Probe: %s (int=%d f32=%s(uulp=%d,fma_ulp=%d) f64=%d(ulp=%d) mac8_f64=%d(ulp=%d) mac8_ma=%d(ulp=%d) mac8_f32=%d(uulp=%d,fma_ulp=%d) bq=%d(ulp=%d) fb=%d)\n",
                    msa_pass ? "PASS" : "FAIL",
                    m->int_ok ? 1 : 0,
                    f32_mode, m->f32_unfused_max_ulp, m->f32_max_ulp,
                    m->f64_ok ? 1 : 0, m->f64_max_ulp,
                    m->mac8_f64_ok ? 1 : 0, m->mac8_f64_max_ulp,
+                   m->mac8_f64_ma_ok ? 1 : 0, m->mac8_f64_ma_max_ulp,
                    m->mac8_f32_ok ? 1 : 0, m->mac8_f32_unfused_ulp, m->mac8_f32_fused_ulp,
                    m->bq_ok ? 1 : 0, m->bq_max_ulp,
                    m->fb_ok ? 1 : 0);
@@ -1108,17 +1137,21 @@ static void format_suite_report(bench_suite_t *su, bool quick)
                    m->msa_f64_mac4_ms,
                    m->msa_f64_mac4_ms > 0.0 ? m->scalar_mac4_ms / m->msa_f64_mac4_ms : 0.0);
         rep_append(su->report, cap, &pos,
-                   "  mac8 (%d iters): fma_sc=%.2fms  f32_sc=%.2fms (%.2fx)  fmadd.w=%.2fms (%.2fx vs fma, %.2fx vs f32)  v2f64(0ulp)=%.2fms (%.2fx)  v2f64(endrnd)=%.2fms (%.2fx)\n",
+                   "  mac8 (%d iters): fma_sc=%.2fms  sc_pre=%.2fms (%.2fx)  v2f64_ma(0ulp)=%.2fms (%.2fx vs fma, %.2fx vs pre)  v2f64_fma(0ulp)=%.2fms (%.2fx)  v2f64_end(ma)=%.2fms (%.2fx)  v2f64_end(fma)=%.2fms (%.2fx)  f32_sc=%.2fms  fmadd.w=%.2fms\n",
                    m->mac8_iters, m->scalar_mac8_ms,
-                   m->scalar_f32_mac8_ms,
-                   m->scalar_f32_mac8_ms > 0.0 ? m->scalar_mac8_ms / m->scalar_f32_mac8_ms : 0.0,
-                   m->msa_f32_mac8_ms,
-                   m->msa_f32_mac8_ms > 0.0 ? m->scalar_mac8_ms / m->msa_f32_mac8_ms : 0.0,
-                   m->msa_f32_mac8_ms > 0.0 ? m->scalar_f32_mac8_ms / m->msa_f32_mac8_ms : 0.0,
+                   m->scalar_pre_mac8_ms,
+                   m->scalar_pre_mac8_ms > 0.0 ? m->scalar_mac8_ms / m->scalar_pre_mac8_ms : 0.0,
+                   m->msa_f64_ma_mac8_ms,
+                   m->msa_f64_ma_mac8_ms > 0.0 ? m->scalar_mac8_ms / m->msa_f64_ma_mac8_ms : 0.0,
+                   m->msa_f64_ma_mac8_ms > 0.0 ? m->scalar_pre_mac8_ms / m->msa_f64_ma_mac8_ms : 0.0,
                    m->msa_f64_mac8_ms,
                    m->msa_f64_mac8_ms > 0.0 ? m->scalar_mac8_ms / m->msa_f64_mac8_ms : 0.0,
+                   m->msa_f64_ma_endrnd_mac8_ms,
+                   m->msa_f64_ma_endrnd_mac8_ms > 0.0 ? m->scalar_mac8_ms / m->msa_f64_ma_endrnd_mac8_ms : 0.0,
                    m->msa_f64_endrnd_mac8_ms,
-                   m->msa_f64_endrnd_mac8_ms > 0.0 ? m->scalar_mac8_ms / m->msa_f64_endrnd_mac8_ms : 0.0);
+                   m->msa_f64_endrnd_mac8_ms > 0.0 ? m->scalar_mac8_ms / m->msa_f64_endrnd_mac8_ms : 0.0,
+                   m->scalar_f32_mac8_ms,
+                   m->msa_f32_mac8_ms);
         rep_append(su->report, cap, &pos,
                    "  bq_v2f64(w/cvt, %d hops): scalar=%.2fms  msa=%.2fms (%.2fx)\n",
                    m->bq_hops, m->scalar_bq_ms, m->msa_bq_v2f64_ms,
@@ -1185,7 +1218,7 @@ static void format_suite_report(bench_suite_t *su, bool quick)
     }
 
     rep_append(su->report, cap, &pos,
-               "\n[Stage 0 Gate: F76 <= 50%% 1-core (leaves >=10%% for decode)]\n"
+               "\n[Stage 2A+3 Gate: F76 <= 50%% 1-core & 0-LSB bit-exact]\n"
                "Result: %s\n",
                su->gate_pass ? "PASS" : "FAIL");
 }
@@ -1223,7 +1256,7 @@ static void run_suite(bench_suite_t *su, bool quick, suite_progress_fn prog,
     su->mem_size_ok = (su->mem_size == DSEE_EXPECTED_MEM_SIZE);
 
     if (prog)
-        prog("Self-checking s32 vs f32...", 3, ud);
+        prog("Self-checking s32 vs f32 (0-LSB)...", 4, ud);
     su->s32_f76_max_lsb = check_s32_vs_f32(44100, 44100, "mp3", 128);
     su->s32_2x_max_lsb = check_s32_vs_f32(44100, 88200, "mp3", 128);
     su->s32_heq_max_lsb = check_s32_vs_f32(44100, 44100, "flac", 900);
@@ -1231,22 +1264,22 @@ static void run_suite(bench_suite_t *su, bool quick, suite_progress_fn prog,
     su->bench_count = 5;
     for (int i = 0; i < 5; ++i) {
         if (prog)
-            prog(k_benches[i].label, 6 + i * 11, ud);
+            prog(k_benches[i].label, 8 + i * 10, ud);
         run_one_bench(&k_benches[i], quick, &su->benches[i]);
     }
 
     if (prog)
-        prog("Profiling DSEE stages...", 62, ud);
+        prog("Profiling DSEE stages (0-LSB)...", 60, ud);
     su->timer_overhead_ns = measure_timer_overhead_ns();
     su->profile_count = 4;
     for (int i = 0; i < 4; ++i) {
         if (prog)
-            prog(k_benches[i].label, 64 + i * 5, ud);
+            prog(k_benches[i].label, 62 + i * 5, ud);
         run_one_stage_profile(&k_benches[i], quick, &su->profiles[i]);
     }
 
     if (prog)
-        prog("Running MSA 128-bit & FB probe...", 84, ud);
+        prog("Running MSA 128-bit & FB probe...", 82, ud);
     msa_probe_run(quick, &su->msa);
 
     if (prog)
@@ -1257,11 +1290,11 @@ static void run_suite(bench_suite_t *su, bool quick, suite_progress_fn prog,
         msa_fbdev_probe_run(quick, &su->fbdev);
 
     if (prog)
-        prog("Running MIPS32r2 madd4 probe...", 91, ud);
+        prog("Running MIPS32r2 madd4 probe...", 92, ud);
     run_madd4_probe(quick, &su->madd4);
 
     if (prog)
-        prog("Measuring impulse delays...", 95, ud);
+        prog("Measuring impulse delays...", 96, ud);
     su->delay_count = 6;
     for (int i = 0; i < 6; ++i)
         run_impulse_probe(&k_delays[i], &su->delays[i]);
@@ -1269,7 +1302,8 @@ static void run_suite(bench_suite_t *su, bool quick, suite_progress_fn prog,
     read_battery(&su->bat_after);
     su->rss_kb = read_rss_kb();
 
-    bool gate = su->mem_size_ok && (su->s32_f76_max_lsb == 0) && (su->s32_2x_max_lsb == 0);
+    bool gate = su->mem_size_ok && (su->s32_f76_max_lsb == 0) &&
+                (su->s32_2x_max_lsb == 0);
     for (int i = 0; i < 5; ++i) {
         if (k_benches[i].gate_f76) {
             if (!su->benches[i].ok || su->benches[i].cpu_pct > 50.0)
@@ -1743,7 +1777,7 @@ static int run_gui(void)
     disp.hor_res = SCREEN_SIZE;
     disp.ver_res = SCREEN_SIZE;
     disp.rotated = LV_DISP_ROT_180;
-    disp.sw_rotate = 1;
+    disp.sw_rotate = 0;
     lv_disp_drv_register(&disp);
 
     lv_indev_drv_t indev;
@@ -1758,7 +1792,7 @@ static int run_gui(void)
     lv_obj_set_style_text_font(scr, &lv_font_montserrat_14, 0);
 
     lv_obj_t *title = lv_label_create(scr);
-    lv_label_set_text(title, "DSEE HX Stage 1 Bench");
+    lv_label_set_text(title, "DSEE HX Stage 2+3 Bench");
     lv_obj_set_style_text_color(title, lv_color_hex(0x38bdf8), 0);
     lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 14);
 
@@ -1847,11 +1881,12 @@ static int run_gui(void)
                                  mp->sigill ? "SIGILL" :
                                  (mp->executed && mp->int_ok && mp->f32_ok &&
                                   mp->f64_ok && mp->bq_ok && mp->fb_ok &&
-                                  mp->mac8_f64_ok && mp->mac8_f32_ok) ? "PASS" : "FAIL";
+                                  mp->mac8_f64_ok && mp->mac8_f64_ma_ok &&
+                                  mp->mac8_f32_ok) ? "PASS" : "FAIL";
             const char *m4_st = !g_suite.madd4.compiled_mips ? "SKIP" :
                                 g_suite.madd4.ok ? "PASS" : "FAIL";
-            double mac8_w = (mp->msa_f32_mac8_ms > 0.0) ? (mp->scalar_mac8_ms / mp->msa_f32_mac8_ms) : 0.0;
-            double mac8_d = (mp->msa_f64_mac8_ms > 0.0) ? (mp->scalar_mac8_ms / mp->msa_f64_mac8_ms) : 0.0;
+            double mac8_ma = (mp->msa_f64_ma_mac8_ms > 0.0) ? (mp->scalar_mac8_ms / mp->msa_f64_ma_mac8_ms) : 0.0;
+            double sc_pre = (mp->scalar_pre_mac8_ms > 0.0) ? (mp->scalar_mac8_ms / mp->scalar_pre_mac8_ms) : 0.0;
             double bq_sp = (mp->msa_bq_v2f64_ms > 0.0) ? (mp->scalar_bq_ms / mp->msa_bq_v2f64_ms) : 0.0;
             const fbdev_probe_result_t *fbp = &g_suite.fbdev;
             double fb_sp = (fbp->available && fbp->executed_msa && fbp->ram_msa_rot180_ms > 0.0)
@@ -1859,27 +1894,25 @@ static int run_gui(void)
                                : 0.0;
             char summary[1280];
             snprintf(summary, sizeof(summary),
-                     "F76 44k: %.1f%% (%.1fx)  48k: %.1f%% (%.1fx)\n"
-                     "2x  88k: %.1f%% (%.1fx)  96k: %.1f%% (%.1fx)\n"
-                     "4x 176k: %.1f%% (%.1fx)  RSS:%lu KiB\n"
-                     "MSA:%s (m8w:%.1fx m8d:%.1fx bq:%.1fx)\n"
+                     "0-LSB F76: %.1f%% / %.1f%%\n"
+                     "0-LSB 2x:  %.1f%% / %.1f%%\n"
+                     "0-LSB 4x:  %.1f%%\n"
+                     "MSA:%s (m8ma:%.2fx pre:%.2fx bq:%.2fx)\n"
                      "FB0:%s rot:%.1fx  MADD4:%s (%.2fx)\n"
-                     "s32==f32 lsb: f76=%d 2x=%d mem:%s\n"
+                     "s32==f32 lsb: f76=%d 2x=%d RSS:%luK\n"
                      "BAT: %d%% %dmA %.1fC -> %dmA %.1fC\n"
                      "Report: /tmp/sdcard/dsee_bench_report.txt",
-                     g_suite.benches[0].cpu_pct, g_suite.benches[0].xrt,
-                     g_suite.benches[1].cpu_pct, g_suite.benches[1].xrt,
-                     g_suite.benches[2].cpu_pct, g_suite.benches[2].xrt,
-                     g_suite.benches[3].cpu_pct, g_suite.benches[3].xrt,
-                     g_suite.benches[4].cpu_pct, g_suite.benches[4].xrt,
-                     g_suite.rss_kb,
-                     msa_st, mac8_w, mac8_d, bq_sp,
+                     g_suite.benches[0].cpu_pct,
+                     g_suite.benches[1].cpu_pct,
+                     g_suite.benches[2].cpu_pct,
+                     g_suite.benches[3].cpu_pct,
+                     g_suite.benches[4].cpu_pct,
+                     msa_st, mac8_ma, sc_pre, bq_sp,
                      fbp->available ? (fbp->ok ? "OK" : "BAD") : "N/A",
                      fb_sp,
                      m4_st,
                      g_suite.madd4.madd4_ms > 0.0 ? g_suite.madd4.nomadd4_ms / g_suite.madd4.madd4_ms : 0.0,
-                     g_suite.s32_f76_max_lsb, g_suite.s32_2x_max_lsb,
-                     g_suite.mem_size_ok ? "OK" : "BAD",
+                     g_suite.s32_f76_max_lsb, g_suite.s32_2x_max_lsb, g_suite.rss_kb,
                      g_suite.bat_before.bat_cap, g_suite.bat_before.bat_ma,
                      g_suite.bat_before.bat_temp_decic > -500 ? g_suite.bat_before.bat_temp_decic * 0.1 : 0.0,
                      g_suite.bat_after.bat_ma,
@@ -1899,6 +1932,7 @@ static int run_gui(void)
             if (do_fb_probe) {
                 fbdev_probe_result_t tmp;
                 msa_fbdev_probe_run(fb_quick, &tmp);
+                fbdev_mark_all_dirty();
                 pthread_mutex_lock(&g_fbdev_lock);
                 g_fbdev_res = tmp;
                 g_fbdev_done = true;

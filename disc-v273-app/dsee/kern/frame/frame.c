@@ -1,6 +1,7 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "dsee_msa.h"
 #include "dsee_prof.h"
 #include "dsx.h"
 #include "mem_io.h"
@@ -40,10 +41,14 @@ static void dsee_quant_frame(float *frame, int n)
 static void heq_i32_to_f32(const int32_t *heq, float *frame, int n_in, int n_out)
 {
     int i;
-    for (i = 0; i < n_out; i++)
-        frame[i] = 0.f;
+    if (dsee_msa_available()) {
+        dsee_heq_i32_to_f32_msa(heq, frame, n_in, n_out);
+        return;
+    }
     for (i = 0; i < n_in; i++)
         frame[i] = (float)((double)heq[i] * 0x1p-31);
+    for (i = n_in; i < n_out; i++)
+        frame[i] = 0.f;
 }
 
 /* 1 = HEQ on (default); 0 = dry pass-through (advanced bypass). */
@@ -61,8 +66,8 @@ int dsee_process_i32(uint8_t *mem, float *ring0, float *ring1,
                      int n_out_ch, float *out)
 {
     int h;
-    int32_t heq[DSEE_MAX_HOP_SAMPLES];
-    float frame[DSEE_MAX_HOP_SAMPLES];
+    int32_t heq[DSEE_MAX_HOP_SAMPLES] __attribute__((aligned(16)));
+    float frame[DSEE_MAX_HOP_SAMPLES] __attribute__((aligned(16)));
     int f76_on, f80_on;
 
     if (hops < 0 || n_in < 2 || (n_in & 1) || n_out < 1 ||
@@ -101,8 +106,8 @@ int dsee_process_i32_s32(uint8_t *mem, float *ring0, float *ring1,
                          int n_out_ch, int32_t *out_s32)
 {
     int h, i;
-    int32_t heq[DSEE_MAX_HOP_SAMPLES];
-    float frame[DSEE_MAX_HOP_SAMPLES];
+    int32_t heq[DSEE_MAX_HOP_SAMPLES] __attribute__((aligned(16)));
+    float frame[DSEE_MAX_HOP_SAMPLES] __attribute__((aligned(16)));
     int f76_on, f80_on;
 
     if (hops < 0 || n_in < 2 || (n_in & 1) || n_out < 1 ||
@@ -154,8 +159,12 @@ int dsee_process_i32_s32(uint8_t *mem, float *ring0, float *ring1,
 
         {
             DSEE_PROF_START(tp_cvt_out);
-            for (i = 0; i < n_out; i++)
-                hop_out[i] = dsee_f32_to_q31(frame[i]);
+            if (dsee_msa_available()) {
+                dsee_f32_to_q31_msa(frame, hop_out, n_out);
+            } else {
+                for (i = 0; i < n_out; i++)
+                    hop_out[i] = dsee_f32_to_q31(frame[i]);
+            }
             DSEE_PROF_END(DSEE_PROF_CVT, tp_cvt_out);
         }
     }

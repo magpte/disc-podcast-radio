@@ -31,14 +31,15 @@ DSEE_INC := -I$(DSEE_DIR)/kern/include \
             -I$(DSEE_DIR)/config/probe
 
 DSEE_SRCS := $(shell find $(DSEE_DIR)/kern $(DSEE_DIR)/config -name '*.c' | sort)
-DSEE_OBJS := $(patsubst $(DSEE_DIR)/%.c,build/dsee/%.o,$(DSEE_SRCS))
+DSEE_LTO_SRCS := $(filter-out $(DSEE_DIR)/kern/common/dsee_msa.c,$(DSEE_SRCS))
+DSEE_OBJS := $(patsubst $(DSEE_DIR)/%.c,build/dsee/%.o,$(DSEE_LTO_SRCS)) build/dsee/kern/common/dsee_msa.o
 
 CPPFLAGS += $(DSEE_INC)
 CPPFLAGS += -I$(LVGL)/include -I$(LVGL)/include/lvgl/src
 CPPFLAGS += -I$(FREETYPE)/include/freetype2
 CPPFLAGS += -I$(LV_DRIVERS) -I$(LV_DRIVERS)/display -I$(LV_DRIVERS)/indev
 CPPFLAGS += -I$(TINYALSA)/include/tinyalsa
-CPPFLAGS += -I$(DISC_HW)/include
+CPPFLAGS += -I$(DISC_HW)/include -I..
 CPPFLAGS += -D_GNU_SOURCE -DLV_CONF_INCLUDE_SIMPLE -DLV_LVGL_H_INCLUDE_SIMPLE
 CPPFLAGS += -DMAKE_SCREEN_RESOLUTION=2 -DMAKE_FBIO_WAITFORVSYNC -DLV_MAKE_BY_MIPS
 
@@ -52,7 +53,7 @@ LDFLAGS += -flto -O2 -ffp-contract=off -fno-math-errno -no-pie -Wl,--dynamic-lin
 TARGET := build/dsee_bench
 MIPS_CLI_TARGET := build/dsee_bench_mips_cli
 PACKAGE_DIR := build/tfcard/apps/dsee_bench
-OBJECTS := build/dsee_bench.o build/msa_probe.o build/madd4_probe.o build/fbdev.o build/evdev.o $(DSEE_OBJS)
+OBJECTS := build/dsee_bench.o build/msa_probe.o build/madd4_probe.o build/fbdev_disc.o build/fbdev_msa.o build/evdev.o $(DSEE_OBJS)
 
 DISC_HW_LIB := $(DISC_HW)/lib/libdisc_hw.so.1
 TINYALSA_LIB := $(TINYALSA)/lib/libtinyalsa.so
@@ -90,12 +91,19 @@ build/msa_probe.o: msa_probe.c msa_probe.h | build
 build/madd4_probe.o: madd4_probe.c madd4_probe.h | build
 	$(CC) $(DSEE_INC) -D_GNU_SOURCE -O2 -march=mips32r2 -mmadd4 -fno-strict-aliasing -fno-lto -Wall -Wextra -Werror -fno-stack-protector -U_FORTIFY_SOURCE -c $< -o $@
 
+build/dsee/kern/common/dsee_msa.o: $(DSEE_DIR)/kern/common/dsee_msa.c $(DSEE_DIR)/kern/common/dsee_msa.h
+	@mkdir -p $(dir $@)
+	$(CC) $(DSEE_INC) -D_GNU_SOURCE -O2 -march=mips32r5 -mmsa -fno-tree-vectorize -fno-lto -fno-math-errno -std=gnu11 -fno-strict-aliasing -ffp-contract=off -Wall -Wextra -Werror -fno-stack-protector -U_FORTIFY_SOURCE -c $< -o $@
+
 build/dsee/%.o: $(DSEE_DIR)/%.c $(DSEE_DIR)/kern/common/dsee_prof.h
 	@mkdir -p $(dir $@)
 	$(CC) $(DSEE_INC) -D_GNU_SOURCE $(DSEE_CFLAGS) -c $< -o $@
 
-build/fbdev.o: $(LV_DRIVERS)/display/fbdev.c | build
-	$(CC) $(CPPFLAGS) -O2 -Wall -fno-stack-protector -U_FORTIFY_SOURCE -pthread -c $< -o $@
+build/fbdev_disc.o: ../fbdev_disc.c ../fbdev_msa.h | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -fno-lto -c $< -o $@
+
+build/fbdev_msa.o: ../fbdev_msa.c ../fbdev_msa.h | build
+	$(CC) -D_GNU_SOURCE -O2 -march=mips32r5 -mmsa -fno-tree-vectorize -fno-lto -Wall -Wextra -Werror -fno-stack-protector -U_FORTIFY_SOURCE -c $< -o $@
 
 build/evdev.o: $(LV_DRIVERS)/indev/evdev.c | build
 	$(CC) $(CPPFLAGS) -O2 -Wall -fno-stack-protector -U_FORTIFY_SOURCE -pthread -c $< -o $@

@@ -19,6 +19,7 @@ rm -rf "$WORK_DIR"
 mkdir -p "$WORK_DIR/dsee" "$WORK_DIR/dsee_bench"
 cp -r "$APP_ROOT/dsee/"* "$WORK_DIR/dsee/"
 cp -r "$APP_ROOT/dsee_bench/"* "$WORK_DIR/dsee_bench/"
+cp -f "$APP_ROOT/fbdev_disc.c" "$APP_ROOT/fbdev_msa.h" "$APP_ROOT/fbdev_msa.c" "$WORK_DIR/"
 sed -i 's/\r$//' "$WORK_DIR/dsee_bench/Makefile" "$WORK_DIR/dsee_bench/build_dsee_bench.sh"
 
 echo "==> Validating app.json and icon.png"
@@ -139,6 +140,30 @@ if [ "$m4_cnt" -eq 0 ]; then
     echo "FATAL: Missing expected madd.d instruction in madd4_probe.o!" >&2
     exit 1
 fi
+DM_DIS="$WORK_DIR/dsee_msa_dis.txt"
+mipsel-linux-gnu-objdump -d "$WORK_DIR/dsee_bench/build/dsee/kern/common/dsee_msa.o" > "$DM_DIS"
+for ins in 'fmul\.d' 'fadd\.d' 'fsub\.d' 'fexupr\.d' 'fexupl\.d' 'fexdo\.w' 'bclri\.d' 'fclt\.d' 'bseli\.b' 'insert\.w' 'copy_[su]\.w' 'ffint_s\.d' 'pckev\.w' 'ilvl\.w' 'shf\.w'; do
+    cnt=$(grep -cE "\\b${ins}\\b" "$DM_DIS" || true)
+    echo "  dsee_msa.o ${ins}: ${cnt}"
+    if [ "$cnt" -eq 0 ]; then
+        echo "FATAL: Missing expected MSA instruction ${ins} in dsee_msa.o!" >&2
+        exit 1
+    fi
+done
+for bad_ins in 'fmadd\.w' 'fmadd\.d'; do
+    bcnt=$(grep -cE "\\b${bad_ins}\\b" "$DM_DIS" || true)
+    echo "  dsee_msa.o ${bad_ins} (must be 0): ${bcnt}"
+    if [ "$bcnt" -ne 0 ]; then
+        echo "FATAL: Unexpected ${bad_ins} in pure 0-LSB dsee_msa.o!" >&2
+        exit 1
+    fi
+done
+fb_cnt=$(mipsel-linux-gnu-objdump -d "$WORK_DIR/dsee_bench/build/fbdev_msa.o" | grep -cE '\bshf\.w\b' || true)
+echo "  fbdev_msa.o shf\\.w: ${fb_cnt}"
+if [ "$fb_cnt" -eq 0 ]; then
+    echo "FATAL: Missing expected shf.w instruction in fbdev_msa.o!" >&2
+    exit 1
+fi
 
 echo "--- GLIBC versions ---"
 "${TOOLCHAIN}readelf" -V "$ELF" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu
@@ -166,7 +191,19 @@ mipsel-linux-gnu-gcc -EL -march=mips32r5 -mmsa -mhard-float -mfp64 -mnan=2008 -O
     -I"$WORK_DIR/dsee_bench" -I"$WORK_DIR/dsee/kern/common" \
     "$WORK_DIR/dsee_bench/msa_probe.c" -o "$P5600_BIN"
 qemu-mipsel-static -cpu P5600 "$P5600_BIN"
-echo "MSA P5600 selftest: PASS (int, fmadd.w, fmadd.d 0-ULP, biquad_v2f64 0-ULP+NaN+flush, fb_copy, fb_rot180)!"
+echo "MSA P5600 selftest: PASS (int, fmadd.w, fmadd.d 0-ULP, mac8_f64_muladd 0-ULP, biquad_v2f64 0-ULP+NaN+flush, fb_copy, fb_rot180)!"
+
+echo "==> Smoke-running Stage 2A+3 dsee_msa + fbdev_msa selftest under qemu-mipsel-static -cpu P5600"
+DSEE_P5600_BIN="$WORK_DIR/dsee_msa_p5600_selftest"
+mipsel-linux-gnu-gcc -EL -march=mips32r5 -mmsa -mhard-float -mfp64 -mnan=2008 -O2 -fno-tree-vectorize -ffp-contract=off \
+    -mno-abicalls -fno-pic -no-pie -nostdlib -fno-builtin -Wl,-e,_start \
+    -DDSEE_MSA_SELFTEST -Wall -Wextra -Werror \
+    -I"$WORK_DIR" -I"$WORK_DIR/dsee/kern/common" \
+    "$WORK_DIR/dsee_bench/dsee_msa_selftest.c" \
+    "$WORK_DIR/dsee/kern/common/dsee_msa.c" \
+    "$WORK_DIR/fbdev_msa.c" -o "$DSEE_P5600_BIN"
+qemu-mipsel-static -cpu P5600 "$DSEE_P5600_BIN"
+echo "Stage 2A+3 P5600 selftest: PASS (biquad secs=1..5 0-ULP+NaN, HEQ 44k/192k/wrap/alias 0-LSB+state, envelope_ms 0-ULP, cvt 0-LSB, fbdev_msa copy+rot180)!"
 
 echo "==> Smoke-running MIPS CLI binary under qemu-mipsel-static -cpu XBurstR2 (--cli --quick)"
 echo "    NOTE: QEMU 8.2.2 XBurstR2 silently NOPs 0x78xxxxxx MSA opcodes; MSA kernels verified above on P5600."

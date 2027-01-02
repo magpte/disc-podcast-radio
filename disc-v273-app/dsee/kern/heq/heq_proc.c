@@ -1,3 +1,4 @@
+#include "dsee_msa.h"
 #include <math.h>
 #include <stdint.h>
 #include <string.h>
@@ -95,10 +96,20 @@ EXPORT void dsee_heq(float *ring0, float *ring1, float *hist0, float *hist1,
                      const int32_t *in, int32_t *out, int nframe)
 {
     int n;
-    int cur_lag = *lag;
-    int cur_hidx = *hidx;
-    int d0 = delay[0], d1 = delay[1], d2 = delay[2], d3 = delay[3];
-    int d4 = delay[4], d5 = delay[5], d6 = delay[6];
+    int cur_lag;
+    int cur_hidx;
+    int d0, d1, d2, d3, d4, d5, d6;
+
+    if (nframe > 0 && dsee_msa_available()) {
+        dsee_heq_msa(ring0, ring1, hist0, hist1, lag, hidx, delay, gain,
+                     in, out, nframe);
+        return;
+    }
+
+    cur_lag = *lag;
+    cur_hidx = *hidx;
+    d0 = delay[0]; d1 = delay[1]; d2 = delay[2]; d3 = delay[3];
+    d4 = delay[4]; d5 = delay[5]; d6 = delay[6];
 
     (void)heq_channel;
 

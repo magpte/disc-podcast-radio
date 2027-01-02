@@ -202,7 +202,7 @@ static int run_app(const char *touch_path)
     disp.hor_res = SCREEN_SIZE;
     disp.ver_res = SCREEN_SIZE;
     disp.rotated = LV_DISP_ROT_180;
-    disp.sw_rotate = 1;
+    disp.sw_rotate = 0;
     if (!lv_disp_drv_register(&disp))
         goto cleanup;
 

@@ -39,17 +39,33 @@ void dsee_f76_frame(uint8_t *mem, float *pcm, int n_in_ch,
         }
 
         if (path != DSX_PATH_BYPASS) {
+            {
+                DSEE_PROF_START(tp_bq_a);
+                if (nslots == 2) {
+                    uint32_t u0 = f76_slot_ptrs(cbase, 0);
+                    uint32_t u1 = f76_slot_ptrs(cbase, 1);
+                    dsx_biquad_cascade_stereo(
+                        mem, cbase + F76_OFF_BQ_ANALYSIS,
+                        dsx_F(mem, *(uint32_t *)(mem + u0)),
+                        dsx_F(mem, *(uint32_t *)(mem + u0 + 4) + 832),
+                        dsx_F(mem, u0 - F76_REL_ST_ANAL),
+                        dsx_F(mem, *(uint32_t *)(mem + u1)),
+                        dsx_F(mem, *(uint32_t *)(mem + u1 + 4) + 832),
+                        dsx_F(mem, u1 - F76_REL_ST_ANAL));
+                } else {
+                    for (ch = 0; ch < nslots; ch++) {
+                        uint32_t u = f76_slot_ptrs(cbase, ch);
+                        dsx_biquad_cascade(
+                            mem, cbase + F76_OFF_BQ_ANALYSIS,
+                            dsx_F(mem, *(uint32_t *)(mem + u)),
+                            dsx_F(mem, *(uint32_t *)(mem + u + 4) + 832),
+                            dsx_F(mem, u - F76_REL_ST_ANAL));
+                    }
+                }
+                DSEE_PROF_END(DSEE_PROF_F76_BIQUAD, tp_bq_a);
+            }
             for (ch = 0; ch < nslots; ch++) {
                 uint32_t u = f76_slot_ptrs(cbase, ch);
-                {
-                    DSEE_PROF_START(tp_bq_a);
-                    dsx_biquad_cascade(
-                        mem, cbase + F76_OFF_BQ_ANALYSIS,
-                        dsx_F(mem, *(uint32_t *)(mem + u)),
-                        dsx_F(mem, *(uint32_t *)(mem + u + 4) + 832),
-                        dsx_F(mem, u - F76_REL_ST_ANAL));
-                    DSEE_PROF_END(DSEE_PROF_F76_BIQUAD, tp_bq_a);
-                }
                 {
                     DSEE_PROF_START(tp_en_a);
                     dsx_energy_tap22(mem, *(uint32_t *)(mem + cbase + F76_OFF_ENERGY_COEF_A),
@@ -61,12 +77,25 @@ void dsee_f76_frame(uint8_t *mem, float *pcm, int n_in_ch,
 
             {
                 DSEE_PROF_START(tp_bq_s);
-                for (ch = 0; ch < nslots; ch++) {
-                    uint32_t u = f76_slot_ptrs(cbase, ch);
-                    dsx_biquad_cascade(mem, cbase + F76_OFF_BQ_SIDE,
-                                       dsx_F(mem, *(uint32_t *)(mem + u)),
-                                       dsx_F(mem, u - F76_REL_BQ_DST_SIDE),
-                                       dsx_F(mem, u - F76_REL_ST_SIDE));
+                if (nslots == 2) {
+                    uint32_t u0 = f76_slot_ptrs(cbase, 0);
+                    uint32_t u1 = f76_slot_ptrs(cbase, 1);
+                    dsx_biquad_cascade_stereo(
+                        mem, cbase + F76_OFF_BQ_SIDE,
+                        dsx_F(mem, *(uint32_t *)(mem + u0)),
+                        dsx_F(mem, u0 - F76_REL_BQ_DST_SIDE),
+                        dsx_F(mem, u0 - F76_REL_ST_SIDE),
+                        dsx_F(mem, *(uint32_t *)(mem + u1)),
+                        dsx_F(mem, u1 - F76_REL_BQ_DST_SIDE),
+                        dsx_F(mem, u1 - F76_REL_ST_SIDE));
+                } else {
+                    for (ch = 0; ch < nslots; ch++) {
+                        uint32_t u = f76_slot_ptrs(cbase, ch);
+                        dsx_biquad_cascade(mem, cbase + F76_OFF_BQ_SIDE,
+                                           dsx_F(mem, *(uint32_t *)(mem + u)),
+                                           dsx_F(mem, u - F76_REL_BQ_DST_SIDE),
+                                           dsx_F(mem, u - F76_REL_ST_SIDE));
+                    }
                 }
                 DSEE_PROF_END(DSEE_PROF_F76_BIQUAD, tp_bq_s);
             }
@@ -94,13 +123,26 @@ void dsee_f76_frame(uint8_t *mem, float *pcm, int n_in_ch,
 
             {
                 DSEE_PROF_START(tp_bq_p);
-                for (ch = 0; ch < nslots; ch++) {
-                    uint32_t u2 = f76_slot_ptrs2(cbase, ch);
-                    dsx_biquad_cascade(
+                if (nslots == 2) {
+                    uint32_t u20 = f76_slot_ptrs2(cbase, 0);
+                    uint32_t u21 = f76_slot_ptrs2(cbase, 1);
+                    dsx_biquad_cascade_stereo(
                         mem, cbase + F76_OFF_BQ_POST_ENV,
-                        dsx_F(mem, u2 - F76_REL_BQ_SRC_POST),
-                        dsx_F(mem, *(uint32_t *)(mem + u2) + 160),
-                        dsx_F(mem, u2 - F76_REL_ST_POST_ENV));
+                        dsx_F(mem, u20 - F76_REL_BQ_SRC_POST),
+                        dsx_F(mem, *(uint32_t *)(mem + u20) + 160),
+                        dsx_F(mem, u20 - F76_REL_ST_POST_ENV),
+                        dsx_F(mem, u21 - F76_REL_BQ_SRC_POST),
+                        dsx_F(mem, *(uint32_t *)(mem + u21) + 160),
+                        dsx_F(mem, u21 - F76_REL_ST_POST_ENV));
+                } else {
+                    for (ch = 0; ch < nslots; ch++) {
+                        uint32_t u2 = f76_slot_ptrs2(cbase, ch);
+                        dsx_biquad_cascade(
+                            mem, cbase + F76_OFF_BQ_POST_ENV,
+                            dsx_F(mem, u2 - F76_REL_BQ_SRC_POST),
+                            dsx_F(mem, *(uint32_t *)(mem + u2) + 160),
+                            dsx_F(mem, u2 - F76_REL_ST_POST_ENV));
+                    }
                 }
                 DSEE_PROF_END(DSEE_PROF_F76_BIQUAD, tp_bq_p);
             }
@@ -154,12 +196,25 @@ void dsee_f76_frame(uint8_t *mem, float *pcm, int n_in_ch,
 
     {
         DSEE_PROF_START(tp_bq_m);
-        for (ch = 0; ch < nslots; ch++) {
-            uint32_t u = f76_slot_ptrs(cbase, ch);
-            dsx_biquad_cascade(mem, cbase + F76_OFF_BQ_ANALYSIS,
-                               dsx_F(mem, *(uint32_t *)(mem + u)),
-                               dsx_F(mem, *(uint32_t *)(mem + u)),
-                               dsx_F(mem, u - F76_REL_ST_POST));
+        if (nslots == 2) {
+            uint32_t u0 = f76_slot_ptrs(cbase, 0);
+            uint32_t u1 = f76_slot_ptrs(cbase, 1);
+            dsx_biquad_cascade_stereo(
+                mem, cbase + F76_OFF_BQ_ANALYSIS,
+                dsx_F(mem, *(uint32_t *)(mem + u0)),
+                dsx_F(mem, *(uint32_t *)(mem + u0)),
+                dsx_F(mem, u0 - F76_REL_ST_POST),
+                dsx_F(mem, *(uint32_t *)(mem + u1)),
+                dsx_F(mem, *(uint32_t *)(mem + u1)),
+                dsx_F(mem, u1 - F76_REL_ST_POST));
+        } else {
+            for (ch = 0; ch < nslots; ch++) {
+                uint32_t u = f76_slot_ptrs(cbase, ch);
+                dsx_biquad_cascade(mem, cbase + F76_OFF_BQ_ANALYSIS,
+                                   dsx_F(mem, *(uint32_t *)(mem + u)),
+                                   dsx_F(mem, *(uint32_t *)(mem + u)),
+                                   dsx_F(mem, u - F76_REL_ST_POST));
+            }
         }
         DSEE_PROF_END(DSEE_PROF_F76_BIQUAD, tp_bq_m);
     }
