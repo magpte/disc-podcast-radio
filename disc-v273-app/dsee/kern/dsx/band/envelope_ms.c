@@ -1,4 +1,5 @@
 #include "band_frame.h"
+#include "dsee_msa.h"
 #include <math.h>
 #include "mem_io.h"
 
@@ -19,23 +20,44 @@ void dsx_envelope_ms(uint8_t *mem, int nslots, int nframe, uint32_t coef_off,
     float *cf = dsx_F(mem, coef_off);
     int ch, i;
 
-    /* Pass 1: per-channel envelope trackers. */
-    for (ch = 0; ch < nslots; ch++) {
-        float *in = dsx_F(mem, src_offs[ch]);
-        float *env = st + 3 + ch;
-        float *delay = st + 8 + ch * 5;
-        for (i = 0; i < nframe; i++) {
-            float neu, dev;
-            delay[3] = delay[2];
-            delay[2] = delay[1];
-            delay[1] = delay[0];
-            delay[0] = delay[-1];
-            neu = in[i];
-            delay[-1] = neu;
+    /* Pass 1: per-channel envelope trackers (v2f64 stereo MSA or registerized 5-tap delay). */
+    {
+        double a29 = (double)st[29], a29_1m = 1.0 - a29;
+        double a31 = (double)st[31], a31_1m = 1.0 - a31;
+        if (nslots == 2 && nframe > 0 && dsee_msa_available()) {
+            dsee_envelope_ms_pass1_msa(dsx_F(mem, src_offs[0]), dsx_F(mem, src_offs[1]),
+                                       nframe, st + 8, st + 13, st + 3, st + 4, a29, a31);
+        } else {
+            for (ch = 0; ch < nslots; ch++) {
+                float *in = dsx_F(mem, src_offs[ch]);
+                float *env = st + 3 + ch;
+                float *delay = st + 8 + ch * 5;
+                float dm1 = delay[-1], d0 = delay[0], d1 = delay[1];
+                float d2 = delay[2], d3 = delay[3];
+                float e_diff = env[-2], e_mid = env[0];
+                for (i = 0; i < nframe; i++) {
+                    float neu = in[i];
+                    float dev;
+                    d3 = d2;
+                    d2 = d1;
+                    d1 = d0;
+                    d0 = dm1;
+                    dm1 = neu;
 
-            dev = x87_diff25(delay[1], neu, delay[3]);
-            env[-2] = x87_env(env[-2], dev, st[29]);
-            env[0] = x87_env(env[0], delay[1], st[31]);
+                    dev = x87_diff25(d1, neu, d3);
+                    e_diff = (float)(a29_1m * (double)dev * (double)dev +
+                                     (double)e_diff * a29);
+                    e_mid = (float)(a31_1m * (double)d1 * (double)d1 +
+                                    (double)e_mid * a31);
+                }
+                delay[-1] = dm1;
+                delay[0] = d0;
+                delay[1] = d1;
+                delay[2] = d2;
+                delay[3] = d3;
+                env[-2] = e_diff;
+                env[0] = e_mid;
+            }
         }
     }
 
@@ -69,23 +91,39 @@ void dsx_envelope_ms(uint8_t *mem, int nslots, int nframe, uint32_t coef_off,
         st[27] = (float)pow(10.0, (double)g / 20.0);
     }
 
-    /* Pass 3: apply mid/side reshape into dst buffers. */
-    for (ch = 0; ch < nslots; ch++) {
-        float *src = dsx_F(mem, src_offs[ch]);
-        float *dst = dsx_F(mem, dst_offs[ch]);
-        float *delay = st + 18 + ch * 5;
-        for (i = 0; i < nframe; i++) {
-            float neu, h1, h3;
-            delay[3] = delay[2];
-            delay[2] = delay[1];
-            delay[1] = delay[0];
-            delay[0] = delay[-1];
-            neu = src[i];
-            delay[-1] = neu;
+    /* Pass 3: apply mid/side reshape into dst buffers (v2f64 stereo MSA or registerized 5-tap delay). */
+    {
+        float g27 = st[27];
+        if (nslots == 2 && nframe > 0 && dsee_msa_available()) {
+            dsee_envelope_ms_pass3_msa(dsx_F(mem, src_offs[0]), dsx_F(mem, src_offs[1]),
+                                       dsx_F(mem, dst_offs[0]), dsx_F(mem, dst_offs[1]),
+                                       nframe, st + 18, st + 23, g27);
+        } else {
+            for (ch = 0; ch < nslots; ch++) {
+                float *src = dsx_F(mem, src_offs[ch]);
+                float *dst = dsx_F(mem, dst_offs[ch]);
+                float *delay = st + 18 + ch * 5;
+                float dm1 = delay[-1], d0 = delay[0], d1 = delay[1];
+                float d2 = delay[2], d3 = delay[3];
+                for (i = 0; i < nframe; i++) {
+                    float neu = src[i];
+                    float h1, h3;
+                    d3 = d2;
+                    d2 = d1;
+                    d1 = d0;
+                    d0 = dm1;
+                    dm1 = neu;
 
-            h1 = x87_mul(delay[1], 0.5f);
-            h3 = x87_addmul(neu, delay[3], 0.25f);
-            dst[i] = x87_midside(h1, h3, st[27]);
+                    h1 = x87_mul(d1, 0.5f);
+                    h3 = x87_addmul(neu, d3, 0.25f);
+                    dst[i] = x87_midside(h1, h3, g27);
+                }
+                delay[-1] = dm1;
+                delay[0] = d0;
+                delay[1] = d1;
+                delay[2] = d2;
+                delay[3] = d3;
+            }
         }
     }
 

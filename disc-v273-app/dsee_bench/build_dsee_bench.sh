@@ -19,6 +19,7 @@ rm -rf "$WORK_DIR"
 mkdir -p "$WORK_DIR/dsee" "$WORK_DIR/dsee_bench"
 cp -r "$APP_ROOT/dsee/"* "$WORK_DIR/dsee/"
 cp -r "$APP_ROOT/dsee_bench/"* "$WORK_DIR/dsee_bench/"
+cp -f "$APP_ROOT/fbdev_disc.c" "$APP_ROOT/fbdev_msa.h" "$APP_ROOT/fbdev_msa.c" "$WORK_DIR/"
 sed -i 's/\r$//' "$WORK_DIR/dsee_bench/Makefile" "$WORK_DIR/dsee_bench/build_dsee_bench.sh"
 
 echo "==> Validating app.json and icon.png"
@@ -34,10 +35,14 @@ echo "==> Building and running host ASan/UBSan quick suite"
 make -C "$WORK_DIR/dsee_bench" host-san
 "$WORK_DIR/dsee_bench/build/dsee_bench_host_san" --cli --quick | tee "$WORK_DIR/host_san_report.txt"
 
-echo "==> Building host -O2 CLI/WAV binary"
+echo "==> Building host -O2 CLI/WAV binary (quick + full)"
 make -C "$WORK_DIR/dsee_bench" host
 "$WORK_DIR/dsee_bench/build/dsee_bench_host" --cli --quick --out "$WORK_DIR/host_report.txt" >/dev/null
 cat "$WORK_DIR/host_report.txt"
+"$WORK_DIR/dsee_bench/build/dsee_bench_host" --cli --out "$WORK_DIR/host_full_report.txt" >/dev/null
+echo "--- Host full report length ---"
+wc -c "$WORK_DIR/host_full_report.txt"
+cat "$WORK_DIR/host_full_report.txt"
 
 echo "==> Preparing SDK glibc 2.28 compiler wrapper"
 CC_OVERRIDE=()
@@ -111,11 +116,54 @@ echo "==> Cross-compiling MIPS dsee_bench package"
 make -C "$WORK_DIR/dsee_bench" SDK_ROOT="$SDK_ROOT" "${CC_OVERRIDE[@]}" package
 
 ELF="$WORK_DIR/dsee_bench/build/dsee_bench"
-echo "==> Verifying ELF binary & section sizes"
+echo "==> Verifying ELF binary, ISA/ASE flags & section sizes"
 file "$ELF"
 mipsel-linux-gnu-size "$ELF" || size "$ELF" || true
 "${TOOLCHAIN}readelf" -h "$ELF" | grep Flags
+"${TOOLCHAIN}readelf" -A "$ELF" | awk 'NR<=30'
 "${TOOLCHAIN}readelf" -l "$ELF" | grep -E 'INTERP' -A1
+
+echo "--- Verifying emitted MSA & madd4 instructions ---"
+DIS_TMP="$WORK_DIR/dsee_bench_dis.txt"
+mipsel-linux-gnu-objdump -d "$WORK_DIR/dsee_bench/build/msa_probe.o" > "$DIS_TMP"
+for ins in 'fmadd\.w' 'fmadd\.d' 'fexupr\.d' 'mul_q\.w' 'shf\.w'; do
+    cnt=$(grep -cE "\\b${ins}\\b" "$DIS_TMP" || true)
+    echo "  msa_probe.o ${ins}: ${cnt}"
+    if [ "$cnt" -eq 0 ]; then
+        echo "FATAL: Missing expected MSA instruction ${ins} in msa_probe.o!" >&2
+        exit 1
+    fi
+done
+m4_cnt=$(mipsel-linux-gnu-objdump -d "$WORK_DIR/dsee_bench/build/madd4_probe.o" | grep -cE '\bmadd\.d\b' || true)
+echo "  madd4_probe.o madd\\.d: ${m4_cnt}"
+if [ "$m4_cnt" -eq 0 ]; then
+    echo "FATAL: Missing expected madd.d instruction in madd4_probe.o!" >&2
+    exit 1
+fi
+DM_DIS="$WORK_DIR/dsee_msa_dis.txt"
+mipsel-linux-gnu-objdump -d "$WORK_DIR/dsee_bench/build/dsee/kern/common/dsee_msa.o" > "$DM_DIS"
+for ins in 'fmul\.d' 'fadd\.d' 'fsub\.d' 'fexupr\.d' 'fexupl\.d' 'fexdo\.w' 'bclri\.d' 'fclt\.d' 'bseli\.b' 'insert\.w' 'copy_[su]\.w' 'ffint_s\.d' 'pckev\.w' 'ilvl\.w' 'shf\.w'; do
+    cnt=$(grep -cE "\\b${ins}\\b" "$DM_DIS" || true)
+    echo "  dsee_msa.o ${ins}: ${cnt}"
+    if [ "$cnt" -eq 0 ]; then
+        echo "FATAL: Missing expected MSA instruction ${ins} in dsee_msa.o!" >&2
+        exit 1
+    fi
+done
+for bad_ins in 'fmadd\.w' 'fmadd\.d'; do
+    bcnt=$(grep -cE "\\b${bad_ins}\\b" "$DM_DIS" || true)
+    echo "  dsee_msa.o ${bad_ins} (must be 0): ${bcnt}"
+    if [ "$bcnt" -ne 0 ]; then
+        echo "FATAL: Unexpected ${bad_ins} in pure 0-LSB dsee_msa.o!" >&2
+        exit 1
+    fi
+done
+fb_cnt=$(mipsel-linux-gnu-objdump -d "$WORK_DIR/dsee_bench/build/fbdev_msa.o" | grep -cE '\bshf\.w\b' || true)
+echo "  fbdev_msa.o shf\\.w: ${fb_cnt}"
+if [ "$fb_cnt" -eq 0 ]; then
+    echo "FATAL: Missing expected shf.w instruction in fbdev_msa.o!" >&2
+    exit 1
+fi
 
 echo "--- GLIBC versions ---"
 "${TOOLCHAIN}readelf" -V "$ELF" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu
@@ -135,7 +183,30 @@ if [ -n "$BAD_NEEDED" ]; then
 fi
 echo "DT_NEEDED Gate PASS!"
 
-echo "==> Smoke-running MIPS CLI binary under qemu-mipsel-static (--cli --quick)"
+echo "==> Smoke-running MSA kernels standalone (-mnan=2008) under qemu-mipsel-static -cpu P5600"
+P5600_BIN="$WORK_DIR/msa_p5600_selftest"
+mipsel-linux-gnu-gcc -EL -march=mips32r5 -mmsa -mhard-float -mfp64 -mnan=2008 -O2 -fno-tree-vectorize -ffp-contract=off \
+    -mno-abicalls -fno-pic -no-pie -nostdlib -fno-builtin -Wl,-e,_start \
+    -DMSA_P5600_SELFTEST -Wall -Wextra -Werror \
+    -I"$WORK_DIR/dsee_bench" -I"$WORK_DIR/dsee/kern/common" \
+    "$WORK_DIR/dsee_bench/msa_probe.c" -o "$P5600_BIN"
+qemu-mipsel-static -cpu P5600 "$P5600_BIN"
+echo "MSA P5600 selftest: PASS (int, fmadd.w, fmadd.d 0-ULP, mac8_f64_muladd 0-ULP, biquad_v2f64 0-ULP+NaN+flush, fb_copy, fb_rot180)!"
+
+echo "==> Smoke-running Stage 2A+3 dsee_msa + fbdev_msa selftest under qemu-mipsel-static -cpu P5600"
+DSEE_P5600_BIN="$WORK_DIR/dsee_msa_p5600_selftest"
+mipsel-linux-gnu-gcc -EL -march=mips32r5 -mmsa -mhard-float -mfp64 -mnan=2008 -O2 -fno-tree-vectorize -ffp-contract=off \
+    -mno-abicalls -fno-pic -no-pie -nostdlib -fno-builtin -Wl,-e,_start \
+    -DDSEE_MSA_SELFTEST -Wall -Wextra -Werror \
+    -I"$WORK_DIR" -I"$WORK_DIR/dsee/kern/common" \
+    "$WORK_DIR/dsee_bench/dsee_msa_selftest.c" \
+    "$WORK_DIR/dsee/kern/common/dsee_msa.c" \
+    "$WORK_DIR/fbdev_msa.c" -o "$DSEE_P5600_BIN"
+qemu-mipsel-static -cpu P5600 "$DSEE_P5600_BIN"
+echo "Stage 2A+3 P5600 selftest: PASS (biquad secs=1..5 0-ULP+NaN, HEQ 44k/192k/wrap/alias 0-LSB+state, envelope_ms 0-ULP, cvt 0-LSB, fbdev_msa copy+rot180)!"
+
+echo "==> Smoke-running MIPS CLI binary under qemu-mipsel-static -cpu XBurstR2 (--cli --quick)"
+echo "    NOTE: QEMU 8.2.2 XBurstR2 silently NOPs 0x78xxxxxx MSA opcodes; MSA kernels verified above on P5600."
 make -C "$WORK_DIR/dsee_bench" SDK_ROOT="$SDK_ROOT" "${CC_OVERRIDE[@]}" mips-cli
 MIPS_CLI="$WORK_DIR/dsee_bench/build/dsee_bench_mips_cli"
 QEMU_SYSROOT="$SDK_ROOT/toolchain/usr/mipsel-linux-gnu"
@@ -143,10 +214,13 @@ QEMU_LD="$QEMU_SYSROOT/lib/ld-2.28.so"
 if [ ! -e "$QEMU_LD" ]; then
     QEMU_LD="$QEMU_SYSROOT/lib/ld.so.1"
 fi
-qemu-mipsel-static "$QEMU_LD" --library-path "$QEMU_SYSROOT/lib" \
+qemu-mipsel-static -cpu XBurstR2 "$QEMU_LD" --library-path "$QEMU_SYSROOT/lib" \
     "$MIPS_CLI" --cli --quick --out "$WORK_DIR/mips_report.txt" >/dev/null || true
 if [ -s "$WORK_DIR/mips_report.txt" ]; then
     cat "$WORK_DIR/mips_report.txt"
+    echo "--- Checking MADD4 probe under QEMU XBurstR2 ---"
+    grep -q "MADD4 Probe: PASS" "$WORK_DIR/mips_report.txt" || { echo "FATAL: MADD4 Probe did not PASS under QEMU XBurstR2!" >&2; exit 1; }
+    echo "MADD4 Probe: PASS"
     echo "--- Checksum & Delay comparison (host vs MIPS qemu) ---"
     grep -oE "CHK : .*|chk=[0-9a-f]+|peak=.*" "$WORK_DIR/host_report.txt" > "$WORK_DIR/cmp_host.txt"
     grep -oE "CHK : .*|chk=[0-9a-f]+|peak=.*" "$WORK_DIR/mips_report.txt" > "$WORK_DIR/cmp_mips.txt"
